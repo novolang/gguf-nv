@@ -2,8 +2,6 @@
 // the two facts they settle: which version wrote it, and which way
 // round its numbers are.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE MAGIC IS NOT WHAT DETECTS THE BYTE ORDER, AND THIS IS THE ONE
 // THING A GGUF READER GETS WRONG.  The four bytes are `47 47 55 46` —
 // the ASCII `GGUF` — in file order, in a little-endian file and in a
@@ -29,6 +27,9 @@
 // narrow counts would be choosing a four-billion-tensor limit for
 // nothing.
 
+use gguferr
+use ggufrange
+
 // Which way round the numbers in this file are.
 //
 // A GGUF is little-endian unless it says otherwise, and almost every
@@ -50,6 +51,40 @@ pub enum GgufByteOrder
     // Version 3 and later only, and the magic is STILL the four
     // characters in the same order — see the module comment.
     GgufBigEndian
+
+// The four-byte field at `at`, read in the file's own byte order.  A
+// four-byte field always fits an `Int`, so there is nothing to refuse:
+// the version, the value type tag and a tensor's rank are all read
+// through here or through `bytes.u32_*_at` directly.
+fn u32_in(head: Bytes, at: Int, order: GgufByteOrder) -> Int
+    match order
+        GgufLittleEndian => bytes.u32_le_at(head, at) ?? 0
+        GgufBigEndian    => bytes.u32_be_at(head, at) ?? 0
+
+// The `width`-byte field at `at`, read in the file's own byte order.
+//
+// A width of eight is where the format's unsigned numbers stop fitting
+// a signed `Int`: a count or a length with its top bit set comes back
+// from the stdlib's reader as a NEGATIVE number, and every caller here
+// treats a negative answer as the overflow it is rather than as a
+// count.  That is the whole of this package's first line of defence
+// against a file that claims a two-exabyte string — the value is
+// refused before anything is allocated for it.
+fn u64_in(head: Bytes, at: Int, order: GgufByteOrder, width: Int) -> Int
+    if width == 4
+        return u32_in(head, at, order)
+    match order
+        GgufLittleEndian => bytes.u64_le_at(head, at) ?? 0
+        GgufBigEndian    => bytes.u64_be_at(head, at) ?? 0
+
+// Whether this version is one of `supported_versions`.
+fn version_is_supported(version: Int) -> Bool
+    list.contains(supported_versions(), version)
+
+// The count field at `at` of a header, which is four bytes in version 1
+// and eight in 2 and 3.
+fn header_count(head: Bytes, at: Int, order: GgufByteOrder, width: Int) -> Int
+    u64_in(head, at, order, width)
 
 // The header's four fields, with the byte order as a fifth fact the
 // bytes themselves implied.
@@ -85,7 +120,7 @@ pub struct GgufHeader
 //     // : 4
 // ```
 pub fn magic_bytes() -> Bytes
-    todo("gguf-nv.ggufhdr.magic_bytes")
+    bytes.from_str("GGUF")
 
 // The same four bytes read as a little-endian 32-bit integer:
 // 0x46554747, which is 1179993927.
@@ -94,11 +129,11 @@ pub fn magic_bytes() -> Bytes
 // safetensors file or a zip sees the number their own header starts
 // with and recognises it.
 pub fn magic_le() -> Int
-    todo("gguf-nv.ggufhdr.magic_le")
+    bytes.u32_le_at(magic_bytes(), 0) ?? 0
 
 // The range of the magic: four bytes at 0.
 pub fn magic_range() -> GgufRange
-    todo("gguf-nv.ggufhdr.magic_range")
+    ggufrange.range(0, 4)
 
 // The range of the version field: four bytes at 4.
 //
@@ -107,7 +142,7 @@ pub fn magic_range() -> GgufRange
 // eight bytes per file tells it what is a GGUF, and reading the second
 // four tells it what it will cost to read the rest.
 pub fn version_range() -> GgufRange
-    todo("gguf-nv.ggufhdr.version_range")
+    ggufrange.range(4, 4)
 
 // The one read that always answers: twenty-four bytes at 0.
 //
@@ -117,7 +152,7 @@ pub fn version_range() -> GgufRange
 // learn a number it could have had in the first — and twenty-four bytes
 // is smaller than any read a storage device actually performs.
 pub fn probe_range() -> GgufRange
-    todo("gguf-nv.ggufhdr.probe_range")
+    ggufrange.range(0, 24)
 
 // Read the header out of the file's first bytes.
 //
@@ -137,7 +172,43 @@ pub fn probe_range() -> GgufRange
 //         Err(f) => println(f.message())
 // ```
 pub fn parse_header(head: Bytes) -> Result<GgufHeader, GgufFault>
-    todo("gguf-nv.ggufhdr.parse_header")
+    let n = bytes.len(head)
+    if n < 4
+        return Err(GgufTruncated(0, 4, n))
+    if not is_gguf(head)
+        // The number is the little-endian reading of the four bytes,
+        // whatever order the rest of the file would have been in —
+        // there is no order yet, which is the point.
+        return Err(GgufBadMagic(bytes.u32_le_at(head, 0) ?? 0))
+    if n < 8
+        return Err(GgufTruncated(4, 4, n - 4))
+    let version_le = bytes.u32_le_at(head, 4) ?? 0
+    let order = detect_order(version_le)
+    // The version, read the way the order says it was WRITTEN.  For a
+    // big-endian file the little-endian reading is the byte-swapped
+    // number, so the version has to be read again the other way round.
+    let version = u32_in(head, 4, order)
+    if not version_is_supported(version)
+        return Err(GgufUnsupportedVersion(version))
+    // Cannot fail: `count_width` refuses exactly the versions
+    // `version_is_supported` refuses, and the check above has already
+    // turned one of those away.  The `!` is how that is said — a
+    // `match` here would carry an arm no version can reach.
+    let width = count_width(version)!
+    if n < 8 + 2 * width
+        return Err(GgufTruncated(8, 2 * width, n - 8))
+    let tensor_count = header_count(head, 8, order, width)
+    let metadata_count = header_count(head, 8 + width, order, width)
+    // A top bit set is not a count of anything: `header_count` answers
+    // it as a negative number, and a reader that carried on would count
+    // a table of minus two billion entries — which is no iterations at
+    // all, and an index that looks complete and is empty.
+    if tensor_count < 0
+        return Err(GgufCountOverflow("tensor_count", tensor_count))
+    if metadata_count < 0
+        return Err(GgufCountOverflow("metadata_kv_count", metadata_count))
+    Ok(GgufHeader { version: version, tensor_count: tensor_count,
+                    metadata_count: metadata_count, order: order })
 
 // Whether these bytes start with the magic.
 //
@@ -145,7 +216,9 @@ pub fn parse_header(head: Bytes) -> Result<GgufHeader, GgufFault>
 // it does not care about the version, it cares whether to hand the path
 // to a GGUF loader or to a safetensors one.
 pub fn is_gguf(head: Bytes) -> Bool
-    todo("gguf-nv.ggufhdr.is_gguf")
+    if bytes.len(head) < 4
+        return false
+    bytes.slice(head, 0, 4) == magic_bytes()
 
 // Which way round the file is, from the version field read as
 // little-endian.
@@ -164,11 +237,15 @@ pub fn is_gguf(head: Bytes) -> Bool
 //     // : big-endian
 // ```
 pub fn detect_order(version_le: Int) -> GgufByteOrder
-    todo("gguf-nv.ggufhdr.detect_order")
+    if version_le % 65536 == 0
+        return GgufBigEndian
+    GgufLittleEndian
 
 // "little-endian" or "big-endian", for a message.
 pub fn order_name(o: GgufByteOrder) -> Str
-    todo("gguf-nv.ggufhdr.order_name")
+    match o
+        GgufLittleEndian => "little-endian"
+        GgufBigEndian    => "big-endian"
 
 // The versions this reader reads: 1, 2 and 3.
 //
@@ -177,11 +254,11 @@ pub fn order_name(o: GgufByteOrder) -> Str
 // read a version 5 file with version 3's field widths and produce
 // offsets that are wrong by a table.
 pub fn supported_versions() -> [Int]
-    todo("gguf-nv.ggufhdr.supported_versions")
+    [1, 2, 3]
 
 // The version `ggufwrite` emits: 3.
 pub fn latest_version() -> Int
-    todo("gguf-nv.ggufhdr.latest_version")
+    3
 
 // How many bytes a count field occupies in this version: 4 for version
 // 1, 8 for 2 and 3.
@@ -190,15 +267,25 @@ pub fn latest_version() -> Int
 // in the two tables, which is why this lives here and `ggufval` calls
 // it rather than repeating the rule.
 pub fn count_width(version: Int) -> Result<Int, GgufFault>
-    todo("gguf-nv.ggufhdr.count_width")
+    if not version_is_supported(version)
+        return Err(GgufUnsupportedVersion(version))
+    if version == 1
+        return Ok(4)
+    Ok(8)
 
 // The whole header's size: 16 for version 1, 24 for 2 and 3.
 pub fn header_bytes(version: Int) -> Result<Int, GgufFault>
-    todo("gguf-nv.ggufhdr.header_bytes")
+    // Four for the magic, four for the version, and two counts — each
+    // as wide as the version's count width, which is what makes the
+    // header sixteen bytes in version 1 and twenty-four in 2 and 3.
+    // The tensor count comes first, then the metadata count.
+    let w = count_width(version)!
+    Ok(w * 2 + 8)
 
 // The header's own range, which is `header_bytes` at 0.
 pub fn header_range(version: Int) -> Result<GgufRange, GgufFault>
-    todo("gguf-nv.ggufhdr.header_range")
+    let n = header_bytes(version)!
+    Ok(ggufrange.range(0, n))
 
 // The alignment a file that says nothing uses: 32.
 //
@@ -207,7 +294,7 @@ pub fn header_range(version: Int) -> Result<GgufRange, GgufFault>
 // tensor offset in the file is a multiple of it and the data blob
 // starts at the first multiple of it after the tensor-info table.
 pub fn default_alignment() -> Int
-    todo("gguf-nv.ggufhdr.default_alignment")
+    32
 
 // Whether an alignment is one a file may declare: a positive power of
 // two.
@@ -217,7 +304,7 @@ pub fn default_alignment() -> Int
 // implementation of this format and a file that needed a division
 // would load differently in llama.cpp than here.
 pub fn alignment_is_valid(alignment: Int) -> Bool
-    todo("gguf-nv.ggufhdr.alignment_is_valid")
+    alignment > 0 and (alignment & (alignment - 1)) == 0
 
 // The first multiple of `alignment` at or after `offset`.
 //
@@ -227,4 +314,15 @@ pub fn alignment_is_valid(alignment: Int) -> Bool
 // bad alignment is the kind of wrong that shows up as a garbled
 // generation rather than as an error.
 pub fn align_up(offset: Int, alignment: Int) -> Result<Int, GgufFault>
-    todo("gguf-nv.ggufhdr.align_up")
+    if not alignment_is_valid(alignment)
+        return Err(GgufBadAlignment(alignment))
+    if offset <= 0
+        return Ok(0)
+    // Division rather than the mask every implementation uses, because
+    // the mask is only equal to it for a power of two — which is the
+    // thing that was just checked, and writing it this way means the
+    // two can never drift apart.
+    let padded = math.checked_add(offset, alignment - 1) ?? -1
+    if padded < 0
+        return Err(GgufUnsignedOverflow("aligned offset", 64))
+    Ok(padded / alignment * alignment)

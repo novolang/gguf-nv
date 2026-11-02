@@ -1,8 +1,6 @@
 // gguferr.nv — what a GGUF file could not be read as, and the two
 // numbers that say why.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // ONE FAULT TYPE FOR THE WHOLE PACKAGE.  A reader walking a GGUF moves
 // through four stages — the header, the metadata table, the tensor-info
 // table, the data blob — and a caller almost never wants to handle
@@ -155,7 +153,10 @@ impl Error for GgufFault
 //     // : false
 // ```
 pub fn is_corrupt(f: GgufFault) -> Bool
-    todo("gguf-nv.gguferr.is_corrupt")
+    match f
+        GgufOutputFull(_, _) => false
+        GgufKeyNotFound(_)   => false
+        _                    => true
 
 // The byte offset the fault names, or -1 when it names none.
 //
@@ -165,7 +166,11 @@ pub fn is_corrupt(f: GgufFault) -> Bool
 // rest answer -1.  A caller that wants the window is doing the same
 // arithmetic every time, so it is written once here.
 pub fn fault_offset(f: GgufFault) -> Int
-    todo("gguf-nv.gguferr.fault_offset")
+    match f
+        GgufBadMagic(_)                 => 0
+        GgufTruncated(at, _, _)         => at
+        GgufMisalignedTensor(_, off, _) => off
+        _                               => -1
 
 // Which of the four stages the fault came from, as a name: "header",
 // "metadata", "tensors" or "write".
@@ -174,5 +179,29 @@ pub fn fault_offset(f: GgufFault) -> Int
 // is not a model file", a metadata fault means "this model file is
 // damaged", a tensors fault means "this model file disagrees with
 // itself", and a write fault means "your buffer".
+//
+// Four of the fifteen carry no stage of their own, and they are grouped
+// by what they are about rather than by where they were raised: a
+// length field no buffer could hold, an unsigned number that does not
+// fit, and a read that ran off the end are the same sentence wherever
+// they happened, and of the two halves that sentence has — "damaged"
+// and "disagrees with itself" — the count overflow and the short read
+// are the first, and a dimension or an offset that overflows a signed
+// `Int` is the second.
 pub fn fault_stage(f: GgufFault) -> Str
-    todo("gguf-nv.gguferr.fault_stage")
+    match f
+        GgufBadMagic(_)               => "header"
+        GgufUnsupportedVersion(_)     => "header"
+        GgufBadValueType(_)           => "metadata"
+        GgufArrayTooDeep(_)           => "metadata"
+        GgufWrongValueType(_, _, _)   => "metadata"
+        GgufKeyNotFound(_)            => "metadata"
+        GgufBadAlignment(_)           => "metadata"
+        GgufCountOverflow(_, _)       => "metadata"
+        GgufTruncated(_, _, _)        => "metadata"
+        GgufBadTensorType(_)          => "tensors"
+        GgufBadRank(_, _)             => "tensors"
+        GgufMisalignedTensor(_, _, _) => "tensors"
+        GgufRaggedRow(_, _, _)        => "tensors"
+        GgufUnsignedOverflow(_, _)    => "tensors"
+        GgufOutputFull(_, _)          => "write"

@@ -1,8 +1,6 @@
 // ggufval.nv — a metadata value: thirteen types, one of which is an
 // array of the other twelve, or of itself.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE VALUE KEEPS ITS DECLARED TYPE, AND THAT IS THE WHOLE DESIGN.
 // Eight of the thirteen types are integers, and novo-lang has one
 // integer.  A value enum with a single `GgufNum(Int)` variant would
@@ -30,6 +28,9 @@
 // even when the list is empty, because an empty
 // `tokenizer.ggml.merges` still declares STRING and a writer has to
 // write that back.
+
+use ggufhdr
+use gguferr
 
 // Which of the thirteen a value is.
 //
@@ -133,9 +134,53 @@ pub struct GgufKv
     // What the key holds.
     value: GgufValue
 
+// The bytes a value occupies WITHOUT its four-byte type tag, in a file
+// of this version.
+//
+// An array element carries no tag of its own — the tag was declared
+// once for the whole array — so this is the half of `encoded_bytes`
+// that a list sums over its items, and the split is why the two
+// functions exist rather than one.
+fn payload_bytes(v: GgufValue, version: Int) -> Result<Int, GgufFault>
+    let width = ggufhdr.count_width(version)!
+    match v
+        GgufNum(kind, _)         => Ok(scalar_width(kind))
+        GgufReal(kind, _)        => Ok(scalar_width(kind))
+        GgufFlag(_)              => Ok(1)
+        GgufText(value)          => Ok(width + str.len(value))
+        GgufList(element, items) =>
+            // The element type and the count, then the items.  Both
+            // fields are the version's width, which is why this
+            // function needs the version at all.
+            var total = 4 + width
+            for item in items
+                total = total + payload_bytes(item, version)!
+            Ok(total)
+
+// Whether every item declares the type code `want`.  False as soon as
+// one does not — never a list with the odd ones dropped.
+fn same_shape(items: [GgufValue], want: Int) -> Bool
+    for item in items
+        if value_type_code(value_kind(item)) != want
+            return false
+    true
+
 // The format's code for a value type: 0 through 12.
 pub fn value_type_code(t: GgufValueType) -> Int
-    todo("gguf-nv.ggufval.value_type_code")
+    match t
+        GgufTypeUint8   => 0
+        GgufTypeInt8    => 1
+        GgufTypeUint16  => 2
+        GgufTypeInt16   => 3
+        GgufTypeUint32  => 4
+        GgufTypeInt32   => 5
+        GgufTypeFloat32 => 6
+        GgufTypeBool    => 7
+        GgufTypeString  => 8
+        GgufTypeArray   => 9
+        GgufTypeUint64  => 10
+        GgufTypeInt64   => 11
+        GgufTypeFloat64 => 12
 
 // The value type a code names.
 //
@@ -145,7 +190,35 @@ pub fn value_type_code(t: GgufValueType) -> Int
 // because the usual cause is a reader that lost its place two keys
 // ago and the code it reports is the first byte of a string.
 pub fn value_type_of_code(code: Int) -> Result<GgufValueType, GgufFault>
-    todo("gguf-nv.ggufval.value_type_of_code")
+    if code == 0
+        return Ok(GgufTypeUint8)
+    if code == 1
+        return Ok(GgufTypeInt8)
+    if code == 2
+        return Ok(GgufTypeUint16)
+    if code == 3
+        return Ok(GgufTypeInt16)
+    if code == 4
+        return Ok(GgufTypeUint32)
+    if code == 5
+        return Ok(GgufTypeInt32)
+    if code == 6
+        return Ok(GgufTypeFloat32)
+    if code == 7
+        return Ok(GgufTypeBool)
+    if code == 8
+        return Ok(GgufTypeString)
+    if code == 9
+        return Ok(GgufTypeArray)
+    if code == 10
+        return Ok(GgufTypeUint64)
+    if code == 11
+        return Ok(GgufTypeInt64)
+    if code == 12
+        return Ok(GgufTypeFloat64)
+    // A negative code lands here too, which is right: no code is
+    // negative, and a reader that read one has lost its place.
+    Err(GgufBadValueType(code))
 
 // The type's name, lower case, as the specification spells it:
 // "uint8", "int8", … "string", "array", "float64".
@@ -153,7 +226,20 @@ pub fn value_type_of_code(code: Int) -> Result<GgufValueType, GgufFault>
 // The spelling `GgufWrongValueType` uses on both sides, so a message
 // and a lookup table use one vocabulary.
 pub fn value_type_name(t: GgufValueType) -> Str
-    todo("gguf-nv.ggufval.value_type_name")
+    match t
+        GgufTypeUint8   => "uint8"
+        GgufTypeInt8    => "int8"
+        GgufTypeUint16  => "uint16"
+        GgufTypeInt16   => "int16"
+        GgufTypeUint32  => "uint32"
+        GgufTypeInt32   => "int32"
+        GgufTypeFloat32 => "float32"
+        GgufTypeBool    => "bool"
+        GgufTypeString  => "string"
+        GgufTypeArray   => "array"
+        GgufTypeUint64  => "uint64"
+        GgufTypeInt64   => "int64"
+        GgufTypeFloat64 => "float64"
 
 // How many bytes one value of a fixed-width type occupies: 1, 2, 4 or
 // 8.
@@ -163,21 +249,54 @@ pub fn value_type_name(t: GgufValueType) -> Str
 // `4 * count`, and a caller sizing a read of an array of STRING has to
 // walk it.
 pub fn scalar_width(t: GgufValueType) -> Int
-    todo("gguf-nv.ggufval.scalar_width")
+    match t
+        GgufTypeUint8   => 1
+        GgufTypeInt8    => 1
+        GgufTypeBool    => 1
+        GgufTypeUint16  => 2
+        GgufTypeInt16   => 2
+        GgufTypeUint32  => 4
+        GgufTypeInt32   => 4
+        GgufTypeFloat32 => 4
+        GgufTypeUint64  => 8
+        GgufTypeInt64   => 8
+        GgufTypeFloat64 => 8
+        // No fixed width at all, rather than a width of zero: a string
+        // is a length field and that many bytes, and an array is an
+        // element type and a count and that many items.
+        GgufTypeString  => 0
+        GgufTypeArray   => 0
 
 // Whether the type has a fixed width, which is every type but STRING
 // and ARRAY.
 pub fn is_fixed_width(t: GgufValueType) -> Bool
-    todo("gguf-nv.ggufval.is_fixed_width")
+    scalar_width(t) > 0
 
 // Whether the type is one of the eight integers.
 pub fn is_integer_type(t: GgufValueType) -> Bool
-    todo("gguf-nv.ggufval.is_integer_type")
+    match t
+        GgufTypeUint8  => true
+        GgufTypeInt8   => true
+        GgufTypeUint16 => true
+        GgufTypeInt16  => true
+        GgufTypeUint32 => true
+        GgufTypeInt32  => true
+        GgufTypeUint64 => true
+        GgufTypeInt64  => true
+        // A bool is a byte that is 0 or 1, and it is deliberately not
+        // one of the eight: a caller that asked for a number and got a
+        // flag has the wrong key.
+        _              => false
 
 // Whether the type is unsigned, which decides whether a top bit is a
 // sign or a magnitude.
 pub fn is_unsigned_type(t: GgufValueType) -> Bool
-    todo("gguf-nv.ggufval.is_unsigned_type")
+    match t
+        GgufTypeUint8  => true
+        GgufTypeUint16 => true
+        GgufTypeUint32 => true
+        GgufTypeUint64 => true
+        _              => false
 
 // How deep an array may nest before this reader refuses: 8.
 //
@@ -187,14 +306,19 @@ pub fn is_unsigned_type(t: GgufValueType) -> Bool
 // small enough that the recursion cannot exhaust a stack and large
 // enough that no honest file meets it.
 pub fn max_array_depth() -> Int
-    todo("gguf-nv.ggufval.max_array_depth")
+    8
 
 // The declared type of a value: what `ggufwrite` will write it as.
 //
 // `GgufTypeArray` for a list, whatever `kind` says for a number or a
 // real, `GgufTypeBool` for a flag and `GgufTypeString` for text.
 pub fn value_kind(v: GgufValue) -> GgufValueType
-    todo("gguf-nv.ggufval.value_kind")
+    match v
+        GgufNum(kind, _)  => kind
+        GgufReal(kind, _) => kind
+        GgufFlag(_)       => GgufTypeBool
+        GgufText(_)       => GgufTypeString
+        GgufList(_, _)    => GgufTypeArray
 
 // How deep this value nests: 0 for anything but a list, and one more
 // than its deepest item for a list.
@@ -203,7 +327,15 @@ pub fn value_kind(v: GgufValue) -> GgufValueType
 // a tool writing a GGUF should make it before it writes one rather
 // than after some other reader refuses the result.
 pub fn value_depth(v: GgufValue) -> Int
-    todo("gguf-nv.ggufval.value_depth")
+    match v
+        GgufList(_, items) =>
+            var deepest = 0
+            for item in items
+                let d = value_depth(item)
+                if d > deepest
+                    deepest = d
+            deepest + 1
+        _                  => 0
 
 // How many bytes this value occupies in a file of this version,
 // INCLUDING its type tag and, for a list, the element type and count.
@@ -212,12 +344,15 @@ pub fn value_depth(v: GgufValue) -> Int
 // because every string length and every array count is four bytes in
 // version 1 and eight in 2 and 3.
 pub fn encoded_bytes(v: GgufValue, version: Int) -> Result<Int, GgufFault>
-    todo("gguf-nv.ggufval.encoded_bytes")
+    // The tag, then the payload.  Every value in a table carries its
+    // tag, and it is four bytes whether the version is 1 or 3.
+    Ok(4 + payload_bytes(v, version)!)
 
 // How many bytes the whole entry occupies: the key's length field, the
 // key's bytes, the type tag, and the value.
 pub fn kv_bytes(kv: GgufKv, version: Int) -> Result<Int, GgufFault>
-    todo("gguf-nv.ggufval.kv_bytes")
+    let width = ggufhdr.count_width(version)!
+    Ok(width + str.len(kv.key) + encoded_bytes(kv.value, version)!)
 
 // The number, for any of the eight integer widths, and `None` for
 // everything else.
@@ -235,7 +370,9 @@ pub fn kv_bytes(kv: GgufKv, version: Int) -> Result<Int, GgufFault>
 //         None    => println("not a number")
 // ```
 pub fn as_int(v: GgufValue) -> ?Int
-    todo("gguf-nv.ggufval.as_int")
+    match v
+        GgufNum(_, n) => Some(n)
+        _             => None
 
 // The number, for Float32 or Float64, and `None` for everything else.
 //
@@ -244,22 +381,33 @@ pub fn as_int(v: GgufValue) -> ?Int
 // misidentified, and a silent widening would make the mistake
 // permanent.
 pub fn as_float(v: GgufValue) -> ?Float
-    todo("gguf-nv.ggufval.as_float")
+    match v
+        GgufReal(_, f) => Some(f)
+        _              => None
 
 // The flag, and `None` for everything else.
 pub fn as_bool(v: GgufValue) -> ?Bool
-    todo("gguf-nv.ggufval.as_bool")
+    match v
+        GgufFlag(b) => Some(b)
+        _           => None
 
 // The string, and `None` for everything else.
 pub fn as_str(v: GgufValue) -> ?Str
-    todo("gguf-nv.ggufval.as_str")
+    match v
+        GgufText(s) => Some(s)
+        _           => None
 
 // The items, and `None` for everything else.
 //
 // The element type is not returned: a caller that wants it has
 // `value_kind` on any item, or `ggufmeta.list_at`, which answers both.
 pub fn as_list(v: GgufValue) -> ?[GgufValue]
-    todo("gguf-nv.ggufval.as_list")
+    match v
+        // Copied, because the value arrived by value and the caller
+        // keeps the one it passed: without the copy the two would
+        // address one list.
+        GgufList(_, items) => Some(items[:])
+        _                  => None
 
 // The items of a list of strings, and `None` when the value is not a
 // list or any item is not text.
@@ -269,7 +417,17 @@ pub fn as_list(v: GgufValue) -> ?[GgufValue]
 // they are most of the bytes in the metadata table of a real
 // checkpoint.
 pub fn as_str_list(v: GgufValue) -> ?[Str]
-    todo("gguf-nv.ggufval.as_str_list")
+    match v
+        GgufList(_, items) =>
+            // SHORT IS WRONG HERE, not merely lossy: a dropped token
+            // makes every id after it off by one, so the answer for a
+            // list with one non-string item is `None`, not a shorter
+            // list.
+            if not same_shape(items, value_type_code(GgufTypeString))
+                return None
+            var out: [Str] = list.map(items, item => as_str(item) ?? "")
+            Some(out)
+        _                  => None
 
 // The items of a list of any integer width, and `None` otherwise.
 //
@@ -277,14 +435,34 @@ pub fn as_str_list(v: GgufValue) -> ?[Str]
 // hyperparameter list.  The widths may not be mixed — an array is
 // homogeneous — so a list that answers here answers wholly.
 pub fn as_int_list(v: GgufValue) -> ?[Int]
-    todo("gguf-nv.ggufval.as_int_list")
+    match v
+        GgufList(_, items) =>
+            // The list is homogeneous in its declared type, but the
+            // eight integer widths are four different codes, so the
+            // test is "every item is a number" rather than "every item
+            // has one code".
+            for item in items
+                if not is_integer_type(value_kind(item))
+                    return None
+            var out: [Int] = list.map(items, item => as_int(item) ?? 0)
+            Some(out)
+        _                  => None
 
 // The items of a list of Float32 or Float64, and `None` otherwise.
 //
 // `tokenizer.ggml.scores` is the one that matters, and it is as long
 // as the vocabulary.
 pub fn as_float_list(v: GgufValue) -> ?[Float]
-    todo("gguf-nv.ggufval.as_float_list")
+    match v
+        GgufList(element, items) =>
+            let code = value_type_code(element)
+            if code != 6 and code != 12
+                return None
+            if not same_shape(items, code)
+                return None
+            var out: [Float] = list.map(items, item => as_float(item) ?? 0.0)
+            Some(out)
+        _                        => None
 
 // A value printed the way a `gguf dump` tool prints it: the number, the
 // string in quotes, or `[n items of <type>]` for a list.
@@ -294,4 +472,16 @@ pub fn as_float_list(v: GgufValue) -> ?[Float]
 // and a dump that printed them is a dump nobody reads twice.
 // `as_str_list` is there for a caller that wants them.
 pub fn describe(v: GgufValue) -> Str
-    todo("gguf-nv.ggufval.describe")
+    match v
+        GgufNum(_, n)            => "${n}"
+        GgufReal(_, f)           => "${f}"
+        GgufFlag(b)              => if b
+            "true"
+        else
+            "false"
+        GgufText(s)              => "\"" + s + "\""
+        // Not expanded.  `tokenizer.ggml.tokens` is 128,256 strings on
+        // a Llama-3 checkpoint, and a dump that printed them is a dump
+        // nobody reads twice.
+        GgufList(element, items) =>
+            "[${list.len(items)} items of " + value_type_name(element) + "]"

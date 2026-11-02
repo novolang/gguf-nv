@@ -3,15 +3,12 @@
 // writer's push side, and the one signature in the package that binds
 // an effect parameter.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: gguf-nv.<module>.<fn>`.
-//
 // WHY THIS FILE EXISTS SEPARATELY.  The other two suites are about the
 // format — the block layouts, the header, the tables.  This one is
 // about the API: every public function that a caller reaches for and
 // that the first two suites did not have a natural place for.  A
 // function nothing names is a function nobody has read a call site of,
-// and on an interface release that is the only review there is.
+// and a suite that names them is the review of the surface.
 
 use std.test
 use std.bytes
@@ -58,7 +55,7 @@ fn test_every_typed_getter_answers_its_own_family_and_no_other() [io]
 
     test.case("a bool key answers bool_at")
     match ggufmeta.bool_at(m, "llama.rope.scaling.finetuned")
-        Ok(b)  => test.assert(b == false)
+        Ok(b)  => test.assert(not b)
         Err(f) => test.fail(f.message())
 
     test.case("a list answers with the element type the file declared")
@@ -90,7 +87,7 @@ fn test_the_forgiving_getters_swallow_absence_and_the_wrong_type_alike() [io]
 
     test.case("a key that is there answers its own value")
     test.assert(ggufmeta.str_or(m, "general.name", "?") == "a-small-model")
-    test.assert(ggufmeta.bool_or(m, "llama.rope.scaling.finetuned", true) == false)
+    test.assert(not ggufmeta.bool_or(m, "llama.rope.scaling.finetuned", true))
     test.assert_approx(ggufmeta.float_or(m, "llama.attention.layer_norm_rms_epsilon", -1.0),
                        0.00001, 0.000000001)
 

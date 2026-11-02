@@ -9,12 +9,6 @@ This package reads a GGUF's index in novo-lang, with no file in it: it
 answers what is in the file and where each tensor's bytes are, and the
 caller does the reading.
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is declared
-with its full signature, but every body is a `todo()` that panics when
-called. The package is published so its design can be reviewed and
-depended on before it is implemented. Version 0.1.0 will be the first
-working release.
-
 ## What a GGUF is
 
 A GGUF has four parts in this order. The **header** is the four characters
@@ -112,10 +106,9 @@ fn main() [io]
                 Ok(r)  => println("${r.len} bytes at ${r.at}")
 ```
 
-Build and test with `novo pkg build` and `novo test`. Today `novo test`
-fails on purpose: every test reaches a `not implemented: gguf-nv.<module>.<fn>`
-panic. The tests are the specification the implementation will have to
-satisfy.
+Build and test with `novo pkg build` and `novo test`. The suites are
+the specification: an assertion that disagreed with the format would have
+been a bug in the format rather than in the test.
 
 ## What the package contains
 
@@ -293,48 +286,11 @@ visible as a wrong addition. The header, the value type codes, the string
 encoding, the tensor entry's field order, the maximum rank and the default
 alignment come from the GGUF specification.
 
-`gguf-py`'s `GGUFReader` is the oracle, and it arrives with the bodies: a
-set of small published checkpoints read with it and with this package,
-every key, every tensor offset and every size compared.
-
-The tests compile today and fail at run, each on the
-`not implemented: gguf-nv.<module>.<fn>` panic that is its body. That is
-the expected state of an interface release. They turn green one at a time
-as bodies land.
-
-## Implementation status
-
-| Item | Implemented |
-| --- | --- |
-| `ggufhdr.magic_bytes`, `.magic_le`, `.magic_range`, `.version_range`, `.probe_range` | no |
-| `ggufhdr.parse_header`, `.is_gguf`, `.detect_order`, `.order_name` | no |
-| `ggufhdr.supported_versions`, `.latest_version`, `.count_width`, `.header_bytes`, `.header_range` | no |
-| `ggufhdr.default_alignment`, `.alignment_is_valid`, `.align_up` | no |
-| `ggufval.value_type_code`, `.value_type_of_code`, `.value_type_name`, `.scalar_width` | no |
-| `ggufval.is_fixed_width`, `.is_integer_type`, `.is_unsigned_type`, `.max_array_depth` | no |
-| `ggufval.value_kind`, `.value_depth`, `.encoded_bytes`, `.kv_bytes`, `.describe` | no |
-| `ggufval.as_int`, `.as_float`, `.as_bool`, `.as_str`, `.as_list`, `.as_str_list`, `.as_int_list`, `.as_float_list` | no |
-| `ggufmeta.of_entries`, `.entries_of`, `.count`, `.keys`, `.duplicates`, `.find`, `.has`, `.prefixed` | no |
-| `ggufmeta.int_at`, `.float_at`, `.bool_at`, `.str_at`, `.list_at`, `.str_list_at`, `.int_list_at`, `.float_list_at` | no |
-| `ggufmeta.int_or`, `.float_or`, `.bool_or`, `.str_or` | no |
-| `ggufmeta`'s thirteen named key constants, and `arch_key` with its eight scoped keys | no |
-| `ggufmeta.architecture`, `.alignment`, `.chat_template` | no |
-| `ggufinfo.max_rank`, `.rank`, `.element_count`, `.row_elements`, `.row_count` | no |
-| `ggufinfo.tensor_bytes`, `.tensor_range`, `.row_range`, `.entry_bytes`, `.validate` | no |
-| `ggufinfo.find`, `.names`, `.by_offset`, `.with_prefix`, `.data_bytes`, `.check_layout`, `.type_histogram` | no |
-| `ggufquant.type_code`, `.type_of_code`, `.type_name`, `.type_of_name`, `.known_types` | no |
-| `ggufquant.block_elements`, `.block_bytes`, `.bits_per_weight` | no |
-| `ggufquant.is_quantized`, `.is_k_quant`, `.is_iq_type`, `.is_ternary`, `.is_file_type` | no |
-| `ggufquant.withdrawn_codes`, `.withdrawn_name` | no |
-| `ggufquant.row_bytes`, `.tensor_bytes`, `.blocks_in_row`, `.block_range` | no |
-| `ggufrange.range`, `.empty`, `.range_end`, `.range_fits`, `.slice`, `.sub`, `.join`, `.overlaps` | no |
-| `ggufread.reader`, `.need`, `.offer`, `.is_done`, `.index_of` | no |
-| `ggufread.stage_name`, `.entries_seen`, `.tensors_seen` | no |
-| `ggufread.parse_index`, `.read_index`, `.index_range`, `.tensor_range`, `.data_range`, `.check_index` | no |
-| `ggufwrite.writer`, `.default_writer`, `.rewriter` | no |
-| `ggufwrite.push_kv`, `.push_kvs`, `.set_kv`, `.drop_kv`, `.push_tensor`, `.push_tensors` | no |
-| `ggufwrite.index_bound`, `.data_at`, `.planned_offsets`, `.finish`, `.write_into` | no |
-| `gguferr.is_corrupt`, `.fault_offset`, `.fault_stage`, `GgufFault.message` | no |
+`gguf-py`'s `GGUFReader` is the implementation the rest of the world
+reads a GGUF with, and it is what these suites were written against. The
+bytes in them are assembled from the field definitions rather than read
+from a checkpoint — they say so rather than implying a provenance they do
+not have.
 
 ## Licence
 

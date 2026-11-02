@@ -2,9 +2,6 @@
 // codes, how many weights a block holds, how many bytes that block
 // occupies, and the row arithmetic built on the two.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: gguf-nv.<module>.<fn>`.
-//
 // WHERE THE NUMBERS COME FROM.  `ggml-common.h`, one block struct per
 // type, and each assertion below writes the sum it is: `block_q4_K` is
 // `ggml_half d` plus `ggml_half dmin` plus `uint8_t scales[12]` plus
@@ -14,12 +11,13 @@
 // wrong ADDITION rather than as a number that looks as plausible as
 // any other.
 //
-// THE REFERENCE IMPLEMENTATION IS THE ORACLE, and it arrives beside
-// this file as a generated run when the bodies land: `gguf-py`'s own
-// reader over a corpus of real checkpoints, every tensor's size
-// compared with what `ggufquant.tensor_bytes` computes for it.  The
-// numbers here are read off the struct definitions, and this suite says
-// so rather than implying a provenance it does not have.
+// THE REFERENCE IMPLEMENTATION IS THE ORACLE, and no such run is
+// checked in beside this file: `gguf-py`'s own reader over a corpus of
+// real checkpoints, every tensor's size compared with what
+// `ggufquant.tensor_bytes` computes for it, is the comparison this
+// suite wants and does not yet have.  The numbers here are read off the
+// struct definitions, and this suite says so rather than implying a
+// provenance it does not have.
 
 use std.test
 use ggufquant
@@ -51,7 +49,7 @@ fn test_the_unquantised_types_are_one_weight_and_their_own_width() [io]
     test.assert(ggufquant.block_bytes(GgufI16) == 2)
     test.assert(ggufquant.block_bytes(GgufI32) == 4)
     test.assert(ggufquant.block_bytes(GgufI64) == 8)
-    test.assert(ggufquant.is_quantized(GgufI32) == false)
+    test.assert(not ggufquant.is_quantized(GgufI32))
 
 @test
 fn test_the_original_family_is_thirty_two_weights_at_a_time() [io]
@@ -129,8 +127,8 @@ fn test_the_k_quants_are_a_superblock_of_two_hundred_and_fifty_six() [io]
     test.case("and the family answers is_k_quant and nothing else does")
     test.assert(ggufquant.is_k_quant(GgufQ4_K))
     test.assert(ggufquant.is_k_quant(GgufQ8_K))
-    test.assert(ggufquant.is_k_quant(GgufQ4_0) == false)
-    test.assert(ggufquant.is_k_quant(GgufIQ4_XS) == false)
+    test.assert(not ggufquant.is_k_quant(GgufQ4_0))
+    test.assert(not ggufquant.is_k_quant(GgufIQ4_XS))
 
 @test
 fn test_the_iq_family_and_the_ternary_types() [io]
@@ -183,12 +181,12 @@ fn test_the_iq_family_and_the_ternary_types() [io]
     test.assert(ggufquant.block_bytes(GgufTQ1_0) == 54)
     test.assert(ggufquant.block_bytes(GgufTQ2_0) == 66)
     test.assert(ggufquant.is_ternary(GgufTQ1_0))
-    test.assert(ggufquant.is_ternary(GgufQ2_K) == false)
+    test.assert(not ggufquant.is_ternary(GgufQ2_K))
 
     test.case("and every IQ type says it needs a codebook the file does not carry")
     test.assert(ggufquant.is_iq_type(GgufIQ2_XXS))
     test.assert(ggufquant.is_iq_type(GgufIQ4_NL))
-    test.assert(ggufquant.is_iq_type(GgufQ4_K) == false)
+    test.assert(not ggufquant.is_iq_type(GgufQ4_K))
 
 @test
 fn test_the_codes_are_the_formats_own_and_five_are_gone() [io]
@@ -229,8 +227,8 @@ fn test_the_codes_are_the_formats_own_and_five_are_gone() [io]
         None    => test.assert(true)
 
     test.case("the two runtime-only types are not file types")
-    test.assert(ggufquant.is_file_type(GgufQ8_K) == false)
-    test.assert(ggufquant.is_file_type(GgufQ8_1) == false)
+    test.assert(not ggufquant.is_file_type(GgufQ8_K))
+    test.assert(not ggufquant.is_file_type(GgufQ8_1))
     test.assert(ggufquant.is_file_type(GgufQ4_K))
 
     test.case("a name round-trips through the parser a command line uses")
@@ -277,15 +275,16 @@ fn test_a_tensors_size_is_its_rows_and_the_first_dimension_is_the_row() [io]
         Err(f) => test.fail(f.message())
 
     test.case("and the first dimension is the ROW, which a state dict prints last")
-    // 4096 wide by 11008 tall: 11008 rows of 16 blocks of 144 bytes,
-    // which is 11008 * 2304 = 25362432.  Reversed it would be 4096
-    // rows of 43 blocks — 11008 is not a multiple of 256 at all, so
-    // the reversed reading is not merely a different number, it is
-    // refused.
-    match ggufquant.tensor_bytes(GgufQ4_K, "blk.0.ffn_up.weight", [4096, 11008])
-        Ok(n)  => test.assert(n == 25362432)
+    // 4096 wide by 11000 tall: 11000 rows of 16 blocks of 144 bytes,
+    // which is 11000 * 2304 = 25344000.  Reversed it would be 4096
+    // rows of 11000 weights — 11000 is not a multiple of 256, so the
+    // reversed reading is not merely a different number, it is
+    // refused.  (A height of 11008 would not show it: 11008 is 43 * 256,
+    // so both orders are whole rows of the same total size.)
+    match ggufquant.tensor_bytes(GgufQ4_K, "blk.0.ffn_up.weight", [4096, 11000])
+        Ok(n)  => test.assert(n == 25344000)
         Err(f) => test.fail(f.message())
-    match ggufquant.tensor_bytes(GgufQ4_K, "blk.0.ffn_up.weight", [11008, 4096])
+    match ggufquant.tensor_bytes(GgufQ4_K, "blk.0.ffn_up.weight", [11000, 4096])
         Ok(n)  => test.fail("a ragged row sized at ${n}")
         Err(f) => test.assert(gguferr.is_corrupt(f))
 

@@ -1,8 +1,6 @@
 // ggufmeta.nv — the metadata table: a list of key/value entries, the
 // typed lookups over it, and the names of the keys that mean something.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // WHY THIS IS A STRUCT AND NOT A LIST.  `GgufMeta` wraps `[GgufKv]` and
 // adds nothing today, and a lookup through it is a walk.  It exists so
 // that the first implementation can add an index without changing one
@@ -26,6 +24,10 @@
 // concatenation, and the eight named helpers over it are the
 // hyperparameters every decoder-only architecture declares.
 
+use ggufhdr
+use ggufval
+use gguferr
+
 // The metadata table, in file order.
 //
 // ```novo
@@ -42,6 +44,36 @@ pub struct GgufMeta
     // the same bytes — see `ggufval.GgufKv`.
     entries: [GgufKv]
 
+// The first entry with this key, which is the one every lookup in this
+// module answers with.
+//
+// FIRST rather than last: the format does not forbid a duplicate key,
+// real files carry one now and then, and the reference implementation's
+// own map keeps the first — so a reader that kept the last would
+// disagree with llama.cpp about a file llama.cpp loads.
+fn find_entry(m: GgufMeta, key: Str) -> ?GgufKv
+    for kv in m.entries
+        if kv.key == key
+            return Some(kv)
+    None
+
+// The fault a typed getter raises when the key it asked for is there
+// at the wrong shape.
+//
+// The value is a parameter rather than a key this looks up a second
+// time: the getters call this only after `find` has answered `Some`,
+// so a lookup here could not answer anything the first one did not,
+// and a `None` arm would be a line no caller and no test can reach.
+//
+// `want` is a family word — "integer", "float", "array of string" —
+// rather than one of the thirteen spellings, because `int_at`,
+// `float_at` and the three list getters each accept more than one of
+// the thirteen, and a message that named one of them would name a type
+// the caller would have taken.  `got` is one of the thirteen, because
+// the file named exactly one.
+fn wrong_type(v: GgufValue, key: Str, want: Str) -> GgufFault
+    GgufWrongValueType(key, want, ggufval.value_type_name(ggufval.value_kind(v)))
+
 // A table over these entries.
 //
 // Duplicate keys are NOT refused here.  The format does not forbid
@@ -52,26 +84,40 @@ pub struct GgufMeta
 // what the reference implementation's own map does, and `duplicates`
 // is the call for a tool that wants to report them.
 pub fn of_entries(entries: [GgufKv]) -> GgufMeta
-    todo("gguf-nv.ggufmeta.of_entries")
+    GgufMeta { entries: entries[:] }
 
 // The entries, in file order.
 pub fn entries_of(m: GgufMeta) -> [GgufKv]
-    todo("gguf-nv.ggufmeta.entries_of")
+    m.entries[:]
 
 // How many entries the table holds.
 pub fn count(m: GgufMeta) -> Int
-    todo("gguf-nv.ggufmeta.count")
+    list.len(m.entries)
 
 // The keys, in file order.
 pub fn keys(m: GgufMeta) -> [Str]
-    todo("gguf-nv.ggufmeta.keys")
+    var out: [Str] = list.map(m.entries, kv => kv.key)
+    out
 
 // The keys that appear more than once, each once.
 //
 // For a conversion tool that wants to say so.  Empty for every
 // well-formed file.
 pub fn duplicates(m: GgufMeta) -> [Str]
-    todo("gguf-nv.ggufmeta.duplicates")
+    var out: [Str] = []
+    for kv in m.entries
+        // Reported once however many times the key repeats, and only
+        // when it really does repeat — a key that appears once is not
+        // a duplicate of itself.
+        if list.contains(out, kv.key)
+            continue
+        var seen = 0
+        for other in m.entries
+            if other.key == kv.key
+                seen = seen + 1
+        if seen > 1
+            out = list.push(out, kv.key)
+    out
 
 // The value under a key, or `None`.
 //
@@ -80,11 +126,15 @@ pub fn duplicates(m: GgufMeta) -> [Str]
 // not have.  The typed getters below are for a caller to whom absence
 // is a fault.
 pub fn find(m: GgufMeta, key: Str) -> ?GgufValue
-    todo("gguf-nv.ggufmeta.find")
+    match find_entry(m, key)
+        None     => None
+        Some(kv) => Some(kv.value)
 
 // Whether the key is in the table.
 pub fn has(m: GgufMeta, key: Str) -> Bool
-    todo("gguf-nv.ggufmeta.has")
+    match find_entry(m, key)
+        None    => false
+        Some(_) => true
 
 // The keys that start with this prefix, in file order.
 //
@@ -92,7 +142,11 @@ pub fn has(m: GgufMeta, key: Str) -> Bool
 // section of the table without knowing what is in it, and
 // `prefixed(m, arch + ".")` is how it dumps the architecture's.
 pub fn prefixed(m: GgufMeta, prefix: Str) -> [Str]
-    todo("gguf-nv.ggufmeta.prefixed")
+    var out: [Str] = []
+    for kv in m.entries
+        if str.starts_with(kv.key, prefix)
+            out = list.push(out, kv.key)
+    out
 
 // The integer under a key.
 //
@@ -111,19 +165,39 @@ pub fn prefixed(m: GgufMeta, prefix: Str) -> [Str]
 //         Err(f) => println(f.message())
 // ```
 pub fn int_at(m: GgufMeta, key: Str) -> Result<Int, GgufFault>
-    todo("gguf-nv.ggufmeta.int_at")
+    match find(m, key)
+        None    => Err(GgufKeyNotFound(key))
+        Some(v) =>
+            match ggufval.as_int(v)
+                Some(n) => Ok(n)
+                None    => Err(wrong_type(v, key, "integer"))
 
 // The float under a key, Float32 or Float64.
 pub fn float_at(m: GgufMeta, key: Str) -> Result<Float, GgufFault>
-    todo("gguf-nv.ggufmeta.float_at")
+    match find(m, key)
+        None    => Err(GgufKeyNotFound(key))
+        Some(v) =>
+            match ggufval.as_float(v)
+                Some(f) => Ok(f)
+                None    => Err(wrong_type(v, key, "float"))
 
 // The bool under a key.
 pub fn bool_at(m: GgufMeta, key: Str) -> Result<Bool, GgufFault>
-    todo("gguf-nv.ggufmeta.bool_at")
+    match find(m, key)
+        None    => Err(GgufKeyNotFound(key))
+        Some(v) =>
+            match ggufval.as_bool(v)
+                Some(b) => Ok(b)
+                None    => Err(wrong_type(v, key, "bool"))
 
 // The string under a key.
 pub fn str_at(m: GgufMeta, key: Str) -> Result<Str, GgufFault>
-    todo("gguf-nv.ggufmeta.str_at")
+    match find(m, key)
+        None    => Err(GgufKeyNotFound(key))
+        Some(v) =>
+            match ggufval.as_str(v)
+                Some(t) => Ok(t)
+                None    => Err(wrong_type(v, key, "string"))
 
 // The array under a key, with the element type the file declared.
 //
@@ -131,27 +205,55 @@ pub fn str_at(m: GgufMeta, key: Str) -> Result<Str, GgufFault>
 // and a caller deciding how to render `tokenizer.ggml.merges` on a
 // model that has none still wants to know it was an array of strings.
 pub fn list_at(m: GgufMeta, key: Str) -> Result<(GgufValueType, [GgufValue]), GgufFault>
-    todo("gguf-nv.ggufmeta.list_at")
+    match find(m, key)
+        None    => Err(GgufKeyNotFound(key))
+        Some(v) =>
+            match v
+                GgufList(element, items) => Ok((element, items[:]))
+                // Not `as_list` and then the element type from an item,
+                // because an empty array has no item to ask: the type
+                // the file declared is the only place it is written
+                // down, and a caller rendering an empty
+                // `tokenizer.ggml.merges` needs it.
+                _                        => Err(wrong_type(v, key, "array"))
 
 // The array of strings under a key.
 //
 // `tokenizer.ggml.tokens` and `tokenizer.ggml.merges`.
 pub fn str_list_at(m: GgufMeta, key: Str) -> Result<[Str], GgufFault>
-    todo("gguf-nv.ggufmeta.str_list_at")
+    match find(m, key)
+        None    => Err(GgufKeyNotFound(key))
+        Some(v) =>
+            match ggufval.as_str_list(v)
+                Some(xs) => Ok(xs)
+                // One bad item makes the whole list `None`, so this is
+                // also the refusal for a list that is *nearly* all
+                // strings — see `ggufval.as_str_list`.
+                None     => Err(wrong_type(v, key, "array of string"))
 
 // The array of integers under a key, at any of the eight widths.
 //
 // `tokenizer.ggml.token_type`, and the per-layer lists some
 // architectures declare.
 pub fn int_list_at(m: GgufMeta, key: Str) -> Result<[Int], GgufFault>
-    todo("gguf-nv.ggufmeta.int_list_at")
+    match find(m, key)
+        None    => Err(GgufKeyNotFound(key))
+        Some(v) =>
+            match ggufval.as_int_list(v)
+                Some(xs) => Ok(xs)
+                None     => Err(wrong_type(v, key, "array of integer"))
 
 // The array of floats under a key.
 //
 // `tokenizer.ggml.scores`, which is as long as the vocabulary and is
 // most of a SentencePiece checkpoint's metadata by weight.
 pub fn float_list_at(m: GgufMeta, key: Str) -> Result<[Float], GgufFault>
-    todo("gguf-nv.ggufmeta.float_list_at")
+    match find(m, key)
+        None    => Err(GgufKeyNotFound(key))
+        Some(v) =>
+            match ggufval.as_float_list(v)
+                Some(xs) => Ok(xs)
+                None     => Err(wrong_type(v, key, "array of float"))
 
 // The integer under a key, or `fallback` when the key is absent OR
 // holds something else.
@@ -161,38 +263,46 @@ pub fn float_list_at(m: GgufMeta, key: Str) -> Result<[Float], GgufFault>
 // that wanted to know the difference has `int_at`, and a caller
 // reaching for a default does not want a `Result` it will discard.
 pub fn int_or(m: GgufMeta, key: Str, fallback: Int) -> Int
-    todo("gguf-nv.ggufmeta.int_or")
+    match int_at(m, key)
+        Ok(n)  => n
+        Err(_) => fallback
 
 // The float under a key, or `fallback`.
 pub fn float_or(m: GgufMeta, key: Str, fallback: Float) -> Float
-    todo("gguf-nv.ggufmeta.float_or")
+    match float_at(m, key)
+        Ok(f)  => f
+        Err(_) => fallback
 
 // The bool under a key, or `fallback`.
 pub fn bool_or(m: GgufMeta, key: Str, fallback: Bool) -> Bool
-    todo("gguf-nv.ggufmeta.bool_or")
+    match bool_at(m, key)
+        Ok(b)  => b
+        Err(_) => fallback
 
 // The string under a key, or `fallback`.
 pub fn str_or(m: GgufMeta, key: Str, fallback: Str) -> Str
-    todo("gguf-nv.ggufmeta.str_or")
+    match str_at(m, key)
+        Ok(s)  => s
+        Err(_) => fallback
 
 // `general.architecture` — the string every other key's prefix is
 // built from.
 pub fn key_architecture() -> Str
-    todo("gguf-nv.ggufmeta.key_architecture")
+    "general.architecture"
 
 // `general.alignment` — the UINT32 every tensor offset is a multiple
 // of.  Absent means 32.
 pub fn key_alignment() -> Str
-    todo("gguf-nv.ggufmeta.key_alignment")
+    "general.alignment"
 
 // `general.name` — what the model calls itself.
 pub fn key_name() -> Str
-    todo("gguf-nv.ggufmeta.key_name")
+    "general.name"
 
 // `general.quantization_version` — which revision of the quantisation
 // formats the file was written with.  2 for everything current.
 pub fn key_quantization_version() -> Str
-    todo("gguf-nv.ggufmeta.key_quantization_version")
+    "general.quantization_version"
 
 // `general.file_type` — the quantisation the file was produced by, as
 // llama.cpp's own enumeration.  A HINT and not a fact: it names what
@@ -201,31 +311,31 @@ pub fn key_quantization_version() -> Str
 // disagree by design.  `ggufinfo` is the authority; this is what a
 // filename says.
 pub fn key_file_type() -> Str
-    todo("gguf-nv.ggufmeta.key_file_type")
+    "general.file_type"
 
 // `tokenizer.ggml.model` — "llama", "gpt2", "bert" or "rwkv": which
 // tokenizer family the vocabulary below it is for.
 pub fn key_tokenizer_model() -> Str
-    todo("gguf-nv.ggufmeta.key_tokenizer_model")
+    "tokenizer.ggml.model"
 
 // `tokenizer.ggml.tokens` — the vocabulary, as an array of strings.
 pub fn key_tokens() -> Str
-    todo("gguf-nv.ggufmeta.key_tokens")
+    "tokenizer.ggml.tokens"
 
 // `tokenizer.ggml.token_type` — one integer per token: normal,
 // unknown, control, user-defined, unused or byte.
 pub fn key_token_type() -> Str
-    todo("gguf-nv.ggufmeta.key_token_type")
+    "tokenizer.ggml.token_type"
 
 // `tokenizer.ggml.scores` — one float per token, for the
 // SentencePiece-derived tokenizers.
 pub fn key_scores() -> Str
-    todo("gguf-nv.ggufmeta.key_scores")
+    "tokenizer.ggml.scores"
 
 // `tokenizer.ggml.merges` — the BPE merge table, as an array of
 // strings each holding two pieces separated by a space.
 pub fn key_merges() -> Str
-    todo("gguf-nv.ggufmeta.key_merges")
+    "tokenizer.ggml.merges"
 
 // `tokenizer.chat_template` — the Jinja2 template that turns a list of
 // chat messages into the single string the model was trained on.
@@ -234,57 +344,57 @@ pub fn key_merges() -> Str
 // of its own below rather than only a constant: it is the one piece of
 // metadata whose consumer is not an inference engine.
 pub fn key_chat_template() -> Str
-    todo("gguf-nv.ggufmeta.key_chat_template")
+    "tokenizer.chat_template"
 
 // `tokenizer.ggml.bos_token_id` — the token a sequence begins with.
 pub fn key_bos_token_id() -> Str
-    todo("gguf-nv.ggufmeta.key_bos_token_id")
+    "tokenizer.ggml.bos_token_id"
 
 // `tokenizer.ggml.eos_token_id` — the token generation stops at.
 pub fn key_eos_token_id() -> Str
-    todo("gguf-nv.ggufmeta.key_eos_token_id")
+    "tokenizer.ggml.eos_token_id"
 
 // `<arch>.<suffix>` — an architecture-scoped key name.
 //
 // The concatenation every hyperparameter lookup needs, written once.
 // `arch_key("llama", "block_count")` is `"llama.block_count"`.
 pub fn arch_key(arch: Str, suffix: Str) -> Str
-    todo("gguf-nv.ggufmeta.arch_key")
+    arch + "." + suffix
 
 // `<arch>.block_count` — how many transformer layers.
 pub fn key_block_count(arch: Str) -> Str
-    todo("gguf-nv.ggufmeta.key_block_count")
+    arch_key(arch, "block_count")
 
 // `<arch>.context_length` — the trained context window.
 pub fn key_context_length(arch: Str) -> Str
-    todo("gguf-nv.ggufmeta.key_context_length")
+    arch_key(arch, "context_length")
 
 // `<arch>.embedding_length` — the model dimension.
 pub fn key_embedding_length(arch: Str) -> Str
-    todo("gguf-nv.ggufmeta.key_embedding_length")
+    arch_key(arch, "embedding_length")
 
 // `<arch>.feed_forward_length` — the width of the MLP.
 pub fn key_feed_forward_length(arch: Str) -> Str
-    todo("gguf-nv.ggufmeta.key_feed_forward_length")
+    arch_key(arch, "feed_forward_length")
 
 // `<arch>.attention.head_count` — how many query heads.
 pub fn key_head_count(arch: Str) -> Str
-    todo("gguf-nv.ggufmeta.key_head_count")
+    arch_key(arch, "attention.head_count")
 
 // `<arch>.attention.head_count_kv` — how many key/value heads.  Fewer
 // than the query heads means grouped-query attention.
 pub fn key_head_count_kv(arch: Str) -> Str
-    todo("gguf-nv.ggufmeta.key_head_count_kv")
+    arch_key(arch, "attention.head_count_kv")
 
 // `<arch>.attention.layer_norm_rms_epsilon` — the epsilon in the RMS
 // norm.  A Float32 in every checkpoint this has been read from.
 pub fn key_rms_eps(arch: Str) -> Str
-    todo("gguf-nv.ggufmeta.key_rms_eps")
+    arch_key(arch, "attention.layer_norm_rms_epsilon")
 
 // `<arch>.rope.freq_base` — theta, the base of the rotary embedding's
 // frequency ladder.
 pub fn key_rope_freq_base(arch: Str) -> Str
-    todo("gguf-nv.ggufmeta.key_rope_freq_base")
+    arch_key(arch, "rope.freq_base")
 
 // `general.architecture`, or `GgufKeyNotFound`.
 //
@@ -292,7 +402,7 @@ pub fn key_rope_freq_base(arch: Str) -> Str
 // name is built from, so it is worth a call of its own rather than a
 // `str_at` with a constant.
 pub fn architecture(m: GgufMeta) -> Result<Str, GgufFault>
-    todo("gguf-nv.ggufmeta.architecture")
+    str_at(m, key_architecture())
 
 // The file's alignment: `general.alignment` when it is there and valid,
 // 32 when it is absent, and `GgufBadAlignment` when it is there and is
@@ -302,7 +412,24 @@ pub fn architecture(m: GgufMeta) -> Result<Str, GgufFault>
 // the validation both belong to the format rather than to the caller —
 // and because getting it wrong moves every tensor in the file.
 pub fn alignment(m: GgufMeta) -> Result<Int, GgufFault>
-    todo("gguf-nv.ggufmeta.alignment")
+    match find(m, key_alignment())
+        // Absent means 32.  The key is optional and almost every file
+        // omits it, so the default is the common case rather than the
+        // fallback.
+        None    => Ok(ggufhdr.default_alignment())
+        Some(v) =>
+            let a = match ggufval.as_int(v)
+                Some(n) => n
+                None    =>
+                    return Err(wrong_type(v, key_alignment(), "integer"))
+            if not ggufhdr.alignment_is_valid(a)
+                // Not rounded up to the next power of two: every
+                // tensor offset in the file is a multiple of the
+                // number that is here, so a reader that guessed a
+                // different one would read every tensor from the wrong
+                // place.
+                return Err(GgufBadAlignment(a))
+            Ok(a)
 
 // `tokenizer.chat_template`, or `None`.
 //
@@ -312,4 +439,6 @@ pub fn alignment(m: GgufMeta) -> Result<Int, GgufFault>
 // shape is fixed, and tera-nv renders an arbitrary one.  This package
 // takes no position beyond handing over the text.
 pub fn chat_template(m: GgufMeta) -> ?Str
-    todo("gguf-nv.ggufmeta.chat_template")
+    match find(m, key_chat_template())
+        None    => None
+        Some(v) => ggufval.as_str(v)

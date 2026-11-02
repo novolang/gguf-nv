@@ -1,0 +1,579 @@
+// gguf_edge_tests.nv — the damaged, the hostile and the boundary: files
+// that stop in the middle of each of the three regions, a length field
+// that names two exabytes, a value type outside the thirteen, the three
+// readings of the alignment, and the block arithmetic of the four
+// commonest types read end to end out of a file.
+//
+// WHY THIS FILE IS SEPARATE.  The three API suites are the release's own
+// oracle and every case in them is a file that parses.  A reader is
+// judged by the files that do not, and those cases have no natural place
+// there: this is the suite that asks what happens when the harness that
+// built the fixture was interrupted, or when whoever built it wanted the
+// reader to do something expensive.
+//
+// THE SECURITY PROPERTY, which is what most of this file is about.  Every
+// length in the format is an unsigned 64-bit number chosen by the file,
+// and a reader that believed one would ask its host for a buffer no
+// machine has.  The pins below measure that the refusal comes from the
+// NUMBER — a fault that names the count — and not from the short read
+// that a large ask would produce.  Those two are different answers, and
+// only the first one is a reader that refused before it allocated.
+//
+// THE FIXTURE IS ASSEMBLED HERE, field by field, and never through
+// `ggufwrite`: a fixture the writer produced would agree with the reader
+// by construction, and every case below is about bytes that came from
+// somewhere else.
+
+use std.test
+use std.bytes
+use std.str
+use ggufhdr
+use ggufinfo
+use ggufmeta
+use ggufquant
+use ggufrange
+use ggufread
+use gguferr
+use ggufval
+
+// ── the fixture ─────────────────────────────────────────────────────
+
+// A string field: its length, then its bytes.
+//
+// One helper for a key and for a STRING value because the format
+// encodes them the same way — and because a fixture that grew a second
+// spelling of that encoding is a fixture where one of the two can be
+// wrong.
+fn put_str(var c: Cursor, s: Str)
+    c.put_u64(str.len(s))
+    c.put_bytes(bytes.from_str(s))
+
+// One tensor-info entry at the cursor.
+fn put_tensor(var c: Cursor, name: Str, dims: [Int], kind: GgufType, offset: Int)
+    put_str(c, name)
+    c.put_u32(list.len(dims))
+    for d in dims
+        c.put_u64(d)
+    c.put_u32(ggufquant.type_code(kind))
+    c.put_u64(offset)
+
+// A version 3 little-endian file, assembled field by field.
+//
+// `align` is written as `general.alignment` when it is positive and the
+// entry is left out when it is zero, which is the whole three-valued
+// choice the format makes: absent means thirty-two, a power of two is
+// whatever the file says, and anything else is a file no reader should
+// trust.  The entry is a UINT32, which is what every implementation
+// writes.
+//
+// The layout, so a reader can check the sums without running anything:
+//
+//     0   24   header — GGUF, version 3, 2 tensors, 3 metadata entries
+//    24   33   general.alignment     UINT32, the value given
+//    57   45   general.architecture  STRING, "llama"
+//   102   44   general.name          STRING, "edge fixture"
+//   146   33   w   rank 1, dims [4],     F32,  offset 0
+//   179   41   q   rank 2, dims [32, 2], Q8_0, offset 64
+//   220        the index ends here, so with alignment 64 the blob
+//              starts at 256 and the file is 448 bytes long: `w` is 16
+//              bytes at 256 and `q` is 68 bytes at 320
+//
+// With `align` at 0 the alignment entry is not written, the index is 187
+// bytes and the blob starts at 192.  That difference is the point: the
+// same tensors, at different absolute offsets, because of one metadata
+// value — read a 64-aligned file as if it were 32-aligned and every
+// tensor range is sixty-four bytes wrong.
+fn fixture(align: Int) -> Bytes
+    var c = bytes.cursor_le(bytes.zeros(448))
+    c.put_bytes(bytes.from_str("GGUF"))
+    c.put_u32(3)
+    c.put_u64(2)
+    if align > 0
+        c.put_u64(3)
+    else
+        c.put_u64(2)
+    if align > 0
+        put_str(c, "general.alignment")
+        c.put_u32(ggufval.value_type_code(GgufTypeUint32))
+        c.put_u32(align)
+    put_str(c, "general.architecture")
+    c.put_u32(ggufval.value_type_code(GgufTypeString))
+    put_str(c, "llama")
+    put_str(c, "general.name")
+    c.put_u32(ggufval.value_type_code(GgufTypeString))
+    put_str(c, "edge fixture")
+    put_tensor(c, "w", [4], GgufF32, 0)
+    put_tensor(c, "q", [32, 2], GgufQ8_0, 64)
+    c.finish()
+
+// A file whose first metadata entry declares a key of `declared` bytes.
+//
+// Everything after the number is filler: the claim is that the reader
+// decides on the NUMBER, so the fixture only has to be long enough that
+// a reader which asked for it would get a short read instead of the
+// number — which is exactly the fault that must NOT be the one reported.
+fn hostile_key(declared: Int) -> Bytes
+    var c = bytes.cursor_le(bytes.zeros(64))
+    c.put_bytes(bytes.from_str("GGUF"))
+    c.put_u32(3)
+    c.put_u64(0)
+    c.put_u64(1)
+    c.put_u64(declared)
+    c.finish()
+
+// A file whose first metadata entry's STRING value declares `declared`
+// bytes.
+//
+// The other half of the same guard: a key length of 2^62 is a positive
+// number no buffer holds, and a value length of 2^63 read into a signed
+// `Int` is negative — so the two fixtures below take one arm each.
+fn hostile_string(declared: Int) -> Bytes
+    var c = bytes.cursor_le(bytes.zeros(64))
+    c.put_bytes(bytes.from_str("GGUF"))
+    c.put_u32(3)
+    c.put_u64(0)
+    c.put_u64(1)
+    put_str(c, "a")
+    c.put_u32(ggufval.value_type_code(GgufTypeString))
+    c.put_u64(declared)
+    c.finish()
+
+// A file whose first metadata entry's VALUE is tagged with `code`.
+//
+// Four bytes of type, and the thirteen are a closed set: a file that
+// says fourteen is malformed rather than a file this reader can walk
+// further into, and saying so is what keeps a misread table from being
+// reported as a bad model.
+fn unknown_type(code: Int) -> Bytes
+    var c = bytes.cursor_le(bytes.zeros(64))
+    c.put_bytes(bytes.from_str("GGUF"))
+    c.put_u32(3)
+    c.put_u64(0)
+    c.put_u64(1)
+    put_str(c, "a")
+    c.put_u32(code)
+    c.put_u32(0)
+    c.finish()
+
+// ── the truncations ─────────────────────────────────────────────────
+
+@test
+fn test_a_file_that_stops_early_is_a_truncation_at_the_right_offset() [io]
+    let full = fixture(64)
+
+    test.case("in the middle of the header: the probe is the first ask and it fails whole")
+    // The stage is "metadata" for every truncation, which is the
+    // grouping `gguferr.fault_stage` documents: a read that ran off the
+    // end is filed by what it means — a damaged file — rather than by
+    // which of the three regions it happened in.  The offset is what
+    // says where, and it is 0: the probe is the first ask and it is
+    // taken whole or not at all.
+    match ggufread.parse_index(bytes.slice(full, 0, 12))
+        Ok(ix) => test.fail("twelve bytes parsed as v${ix.header.version}")
+        Err(f) =>
+            test.assert(gguferr.is_corrupt(f))
+            test.assert(gguferr.fault_offset(f) == 0)
+            test.assert(gguferr.fault_stage(f) == "metadata")
+
+    test.case("in the middle of the metadata table: at the field that ran out")
+    // The header is 24 bytes and the first entry's key is 17 bytes at
+    // 32, so forty bytes ends inside the key.
+    match ggufread.parse_index(bytes.slice(full, 0, 40))
+        Ok(ix) => test.fail("forty bytes parsed as v${ix.header.version}")
+        Err(f) =>
+            test.assert(gguferr.is_corrupt(f))
+            test.assert(gguferr.fault_offset(f) == 32)
+
+    test.case("in the middle of the tensor-info table")
+    // The metadata table ends at 146 and `w`'s entry is 33 bytes: name
+    // length 146..154, the name, rank 155..159, four dimensions from
+    // 159, the type and the offset.  A hundred and sixty bytes carries
+    // the entry as far as the rank — which is where the reader knows
+    // the entry is 33 bytes long — and then asks for the twenty that
+    // are left, from 159.  The image can hand it one of them, so the
+    // shortage is reported at 159: the ask names twenty bytes and the
+    // answer carries one, which is the fault `offer` raises and not a
+    // short slice.
+    match ggufread.parse_index(bytes.slice(full, 0, 160))
+        Ok(ix) => test.fail("160 bytes parsed as v${ix.header.version}")
+        Err(f) =>
+            test.assert(gguferr.is_corrupt(f))
+            test.assert(gguferr.fault_offset(f) == 159)
+
+    test.case("and the whole index without the weights is not a truncation of the index")
+    // 220 bytes is the index exactly: the parse succeeds, because the
+    // index really is all there, and the file is still one no loader
+    // can read a tensor out of — which is what `check_index` is for.
+    match ggufread.parse_index(bytes.slice(full, 0, 220))
+        Ok(ix) =>
+            test.assert(ix.data_at == 256)
+            match ggufread.check_index(ix, 220)
+                Ok(n)  => test.fail("an index-only file checked out at ${n} byte(s)")
+                Err(f) => test.assert(gguferr.is_corrupt(f))
+        Err(f) => test.fail(f.message())
+
+    test.case("a source is the same machine, so the same file truncates the same way")
+    // `Buffer` is `impl Read[] for Buffer`: no effect row, and it ends
+    // rather than failing — the two ways a source can stop, and the
+    // reader answers both with the position it reached.
+    let src = Buffer.from_bytes(bytes.to_byte_list(bytes.slice(full, 0, 160)))
+    match ggufread.read_index(src)
+        Ok(ix) => test.fail("a truncated source parsed as v${ix.header.version}")
+        Err(f) => test.assert(gguferr.fault_offset(f) == 159)
+    src.drop()
+
+// ── the counts ──────────────────────────────────────────────────────
+
+@test
+fn test_an_enormous_length_is_refused_before_the_bytes_are_asked_for() [io]
+    test.case("the reader's next ask is the length field, and never the length")
+    // 2^62 is the number the format allows and no machine holds.  The
+    // reader asks for the field that carries it — eight bytes — and
+    // refuses on the number itself, so the ask never becomes the
+    // number.  Without the guard the ask would be 2^62 bytes and the
+    // answer would be a truncated read: a fault that names a shortage
+    // instead of a lie.
+    let image = hostile_key(4611686018427387904)
+    var r = ggufread.reader()
+    match ggufread.offer(r, bytes.slice(image, 0, 24))
+        Ok(r2) =>
+            r = r2
+            test.assert_eq(ggufread.stage_name(r), "metadata")
+            test.assert_eq(ggufread.need(r).at, 24)
+            test.assert_eq(ggufread.need(r).len, 8)
+        Err(f) => test.fail(f.message())
+    match ggufread.offer(r, bytes.slice(image, 24, 32))
+        Ok(r3) => test.fail("a key of 2^62 bytes was accepted at ${ggufread.stage_name(r3)}")
+        Err(f) =>
+            test.assert(gguferr.is_corrupt(f))
+            // "metadata key declares 4611686018427387904 item(s)",
+            // not "N byte(s) at 32 in an image of 64".
+            test.assert(str.contains(f.message(), "declares"))
+
+    test.case("and through the whole-image form as well")
+    match ggufread.parse_index(hostile_key(4611686018427387904))
+        Ok(ix) => test.fail("2^62 items parsed as v${ix.header.version}")
+        Err(f) => test.assert(str.contains(f.message(), "declares"))
+
+    test.case("2^63 is a negative Int, and it is refused too")
+    // The same count in the other arm of the guard: as a signed 64-bit
+    // integer, 2^63 is the minimum, so a guard that only compared
+    // against a maximum would let this one through as a very small
+    // string.
+    match ggufread.parse_index(hostile_string(-9223372036854775807 - 1))
+        Ok(ix) => test.fail("a negative string length parsed as v${ix.header.version}")
+        Err(f) =>
+            test.assert(gguferr.is_corrupt(f))
+            test.assert(str.contains(f.message(), "declares"))
+
+    test.case("and the largest length a file may honestly declare is below the bound")
+    // The bound is 1 GiB: a metadata value is a name, a template or a
+    // list of tokens, and the assertion is that a megabyte of it is
+    // still read normally rather than refused.
+    match ggufread.parse_index(hostile_key(1048576))
+        Ok(ix) => test.fail("a megabyte key parsed as v${ix.header.version}")
+        Err(f) => test.assert(str.contains(f.message(), "byte(s) at"))
+
+// ── the closed set of value types ───────────────────────────────────
+
+@test
+fn test_a_value_type_outside_the_thirteen_is_malformed() [io]
+    test.case("thirteen is not one of the thirteen")
+    match ggufread.parse_index(unknown_type(13))
+        Ok(ix) => test.fail("type 13 parsed as v${ix.header.version}")
+        Err(f) =>
+            test.assert(gguferr.is_corrupt(f))
+            test.assert(gguferr.fault_stage(f) == "metadata")
+            test.assert(str.contains(f.message(), "13"))
+
+    test.case("nor is 255, nor is a code with its top bit set")
+    match ggufread.parse_index(unknown_type(255))
+        Ok(ix) => test.fail("type 255 parsed as v${ix.header.version}")
+        Err(f) => test.assert(str.contains(f.message(), "not one of the thirteen"))
+    match ggufread.parse_index(unknown_type(4294967295))
+        Ok(ix) => test.fail("type 4294967295 parsed as v${ix.header.version}")
+        Err(f) => test.assert(str.contains(f.message(), "not one of the thirteen"))
+
+    test.case("and the twelve that are types are still read")
+    // The guard must not have eaten the set: a value of type 12
+    // (FLOAT64) is the far end of it, and this file declares one.
+    var c = bytes.cursor_le(bytes.zeros(64))
+    c.put_bytes(bytes.from_str("GGUF"))
+    c.put_u32(3)
+    c.put_u64(0)
+    c.put_u64(1)
+    put_str(c, "a")
+    c.put_u32(12)
+    c.put_u64(0)
+    match ggufread.parse_index(c.finish())
+        Ok(ix) =>
+            test.assert_eq(ggufmeta.count(ix.meta), 1)
+            match ggufmeta.find(ix.meta, "a")
+                Some(v) => test.assert_eq(ggufval.value_type_name(ggufval.value_kind(v)), "float64")
+                None    => test.fail("the one entry the file declares is missing")
+        Err(f) => test.fail(f.message())
+
+// ── the alignment, read and not assumed ─────────────────────────────
+
+@test
+fn test_the_alignment_moves_the_blob_and_every_tensor_with_it() [io]
+    test.case("sixty-four: the index ends at 220 and the blob starts at 256")
+    match ggufread.parse_index(fixture(64))
+        Ok(ix) =>
+            test.assert_eq(ggufhdr.header_bytes(ix.header.version)!, 24)
+            test.assert_eq(ix.alignment, 64)
+            test.assert_eq(ix.data_at, 256)
+            test.assert_eq(ggufread.index_range(ix).len, 256)
+            test.assert_eq(ggufread.data_range(ix, 448).len, 192)
+            // The relative-vs-absolute pin: the entry below says 0,
+            // and 0 is NOT where the tensor is.  A reader that
+            // returned the directory's number instead of adding
+            // `data_at` to it would answer 0 here.
+            match ggufread.tensor_range(ix, "w")
+                Ok(r)  =>
+                    test.assert_eq(r.at, 256)
+                    test.assert_eq(r.len, 16)
+                    test.assert(r.at != 0)
+                Err(f) => test.fail(f.message())
+            match ggufread.tensor_range(ix, "q")
+                Ok(r)  =>
+                    test.assert_eq(r.at, 320)
+                    test.assert_eq(r.len, 68)
+                Err(f) => test.fail(f.message())
+        Err(f) => test.fail(f.message())
+
+    test.case("and the same file read as if it said thirty-two is a different file")
+    // The alternative reading is not a rounding difference: `w` moves
+    // by sixty-four bytes and the blob starts at 192, which in the
+    // 64-aligned file is still inside the padding.
+    match ggufread.parse_index(fixture(0))
+        Ok(ix) =>
+            test.assert_eq(ix.alignment, 32)
+            test.assert_eq(ix.data_at, 192)
+            match ggufread.tensor_range(ix, "w")
+                Ok(r)  => test.assert_eq(r.at, 192)
+                Err(f) => test.fail(f.message())
+            match ggufread.tensor_range(ix, "q")
+                Ok(r)  => test.assert_eq(r.at, 256)
+                Err(f) => test.fail(f.message())
+        Err(f) => test.fail(f.message())
+
+    test.case("forty-eight is neither the default nor a power of two, so the file is refused")
+    match ggufread.parse_index(fixture(48))
+        Ok(ix) => test.fail("alignment 48 read as ${ix.alignment}")
+        Err(f) =>
+            test.assert(gguferr.is_corrupt(f))
+            test.assert(gguferr.fault_stage(f) == "metadata")
+
+    test.case("a header that declares it is not the one the file was read with")
+    match ggufread.parse_index(fixture(64))
+        Ok(ix) => test.assert(ggufhdr.alignment_is_valid(ix.alignment))
+        Err(f) => test.fail(f.message())
+
+// ── the layout against a file that is short ─────────────────────────
+
+@test
+fn test_the_layout_check_catches_a_file_whose_weights_are_not_all_there() [io]
+    let full = fixture(64)
+    match ggufread.parse_index(full)
+        Ok(ix) =>
+            test.case("the whole file passes, and the blob is its last 192 bytes")
+            match ggufread.check_index(ix, 448)
+                Ok(n)  => test.assert_eq(n, 192)
+                Err(f) => test.fail(f.message())
+
+            test.case("a file cut inside the second tensor's weights fails on the range")
+            // 380 bytes holds all of `w` and all but the last eight
+            // bytes of `q`: the check that catches it is per tensor,
+            // not a sum, so a table that is out of offset order cannot
+            // slip past it.
+            match ggufread.check_index(ix, 380)
+                Ok(n)  => test.fail("a short file checked out at ${n} byte(s)")
+                Err(f) => test.assert(gguferr.is_corrupt(f))
+
+            test.case("a file cut inside the first tensor's weights fails too")
+            match ggufread.check_index(ix, 260)
+                Ok(n)  => test.fail("a short file checked out at ${n} byte(s)")
+                Err(f) => test.assert(gguferr.is_corrupt(f))
+
+            test.case("a length that is not known is not checked, and says so")
+            match ggufread.check_index(ix, -1)
+                Ok(n)  => test.assert_eq(n, 192)
+                Err(f) => test.fail(f.message())
+
+        Err(f) => test.fail(f.message())
+
+// ── the block arithmetic ────────────────────────────────────────────
+
+@test
+fn test_the_four_commonest_types_size_the_way_the_format_says() [io]
+    test.case("the unquantised types are one weight and its own width")
+    // f32 is four bytes and f16 is two, one weight at a time — no
+    // block, no scale, and nothing to round.
+    test.assert_eq(ggufquant.block_elements(GgufF32), 1)
+    test.assert_eq(ggufquant.block_bytes(GgufF32), 4)
+    test.assert_eq(ggufquant.block_elements(GgufF16), 1)
+    test.assert_eq(ggufquant.block_bytes(GgufF16), 2)
+
+    test.case("Q4_0 is thirty-two weights in eighteen bytes: 2 + 16")
+    // `block_q4_0` is one `ggml_half d` and `uint8_t qs[16]`, and each
+    // byte holds two four-bit weights.
+    test.assert_eq(ggufquant.block_elements(GgufQ4_0), 32)
+    test.assert_eq(ggufquant.block_bytes(GgufQ4_0), 2 + 16)
+    test.assert_eq(ggufquant.bits_per_weight(GgufQ4_0), 4.5)
+
+    test.case("Q8_0 is thirty-two weights in thirty-four bytes: 2 + 32")
+    test.assert_eq(ggufquant.block_elements(GgufQ8_0), 32)
+    test.assert_eq(ggufquant.block_bytes(GgufQ8_0), 2 + 32)
+    test.assert_eq(ggufquant.bits_per_weight(GgufQ8_0), 8.5)
+
+    test.case("so a tensor's size is its rows times its blocks times bytes")
+    // F32 [4] is one row of four weights at four bytes: 16.
+    match ggufquant.tensor_bytes(GgufF32, "w", [4])
+        Ok(n)  => test.assert_eq(n, 16)
+        Err(f) => test.fail(f.message())
+    // F16 [128] is one row of 128 one-weight blocks at two bytes: 256.
+    match ggufquant.tensor_bytes(GgufF16, "h", [128])
+        Ok(n)  => test.assert_eq(n, 256)
+        Err(f) => test.fail(f.message())
+    // Q4_0 [32] is one block: 18 bytes, and NOT 32 or 16.
+    match ggufquant.tensor_bytes(GgufQ4_0, "a", [32])
+        Ok(n)  => test.assert_eq(n, 18)
+        Err(f) => test.fail(f.message())
+    // Q4_0 [256, 3] is three rows of eight blocks at eighteen bytes:
+    // 8 * 18 = 144, and 144 * 3 = 432.
+    match ggufquant.tensor_bytes(GgufQ4_0, "b", [256, 3])
+        Ok(n)  => test.assert_eq(n, 8 * 18 * 3)
+        Err(f) => test.fail(f.message())
+    // Q8_0 [32, 2] is two rows of one block at thirty-four: 68, which
+    // is the size the fixture's own second tensor takes in the file
+    // above — the same number by two routes.
+    match ggufquant.tensor_bytes(GgufQ8_0, "q", [32, 2])
+        Ok(n)  => test.assert_eq(n, 2 * 34)
+        Err(f) => test.fail(f.message())
+
+    test.case("and a row that is not a whole number of blocks has no encoding")
+    // Thirty-one weights of a thirty-two-weight block is the boundary
+    // one below a whole row, and it is refused rather than rounded up.
+    match ggufquant.tensor_bytes(GgufQ4_0, "c", [31])
+        Ok(n)  => test.fail("31 weights sized at ${n}")
+        Err(f) => test.assert(gguferr.is_corrupt(f))
+    // And the row COUNT is not checked: `dims[0]` is the row and
+    // everything after it is how many there are, so a tensor of
+    // thirty-two-wide rows is 31 of them — 31 * 18 — and only the
+    // first dimension is the one the block rule is about.
+    match ggufquant.tensor_bytes(GgufQ4_0, "c", [32, 31])
+        Ok(n)  => test.assert_eq(n, 31 * 18)
+        Err(f) => test.fail(f.message())
+    match ggufquant.tensor_bytes(GgufQ4_0, "c", [31, 32])
+        Ok(n)  => test.fail("a 31-wide row sized at ${n}")
+        Err(f) => test.assert(gguferr.is_corrupt(f))
+
+@test
+fn test_the_fixture_reads_its_own_tensors_out_of_the_directory() [io]
+    test.case("the sizes the file's own two entries claim are the sizes the tables give")
+    match ggufread.parse_index(fixture(64))
+        Ok(ix) =>
+            test.assert_eq(list.len(ix.tensors), 2)
+            test.assert_eq(ggufmeta.count(ix.meta), 3)
+            match ggufinfo.find(ix.tensors, "w")
+                Some(info) =>
+                    test.assert_eq(ggufinfo.tensor_bytes(info)!, 16)
+                    test.assert_eq(ggufinfo.rank(info), 1)
+                None       => test.fail("the fixture's first tensor is missing")
+            match ggufinfo.find(ix.tensors, "q")
+                Some(info) =>
+                    test.assert_eq(ggufinfo.tensor_bytes(info)!, 68)
+                    test.assert_eq(ggufinfo.row_elements(info), 32)
+                    test.assert_eq(ggufinfo.row_count(info), 2)
+                None       => test.fail("the fixture's second tensor is missing")
+            // And the ranges tile the blob without overlapping it.
+            match ggufread.check_index(ix, 448)
+                Ok(n)  => test.assert_eq(n, 192)
+                Err(f) => test.fail(f.message())
+        Err(f) => test.fail(f.message())
+
+    test.case("an index read slice by slice reaches the same numbers as one read whole")
+    // The ask protocol is the package's own design claim: the reader
+    // asks, the host answers, and the answers are exactly the ranges
+    // that were asked for and never overlap what has already been
+    // offered.  Walking the fixture one ask at a time and checking
+    // every range against the image is what makes that a measurement.
+    let image = fixture(64)
+    var r = ggufread.reader()
+    var previous = 0
+    var asks = 0
+    while not ggufread.is_done(r)
+        let want = ggufread.need(r)
+        test.assert(want.at >= previous)
+        test.assert(ggufrange.range_fits(want, bytes.len(image)))
+        match ggufread.offer(r, bytes.slice(image, want.at, want.at + want.len))
+            Ok(r2) =>
+                r = r2
+                previous = want.at + want.len
+                asks = asks + 1
+            Err(f) => test.fail(f.message())
+    test.assert(asks > 4)
+    test.assert_eq(ggufread.entries_seen(r), 3)
+    test.assert_eq(ggufread.tensors_seen(r), 2)
+    match ggufread.index_of(r)
+        Ok(ix) =>
+            test.assert_eq(ix.data_at, 256)
+            match ggufread.tensor_range(ix, "q")
+                Ok(q)  => test.assert_eq(q.at, 320)
+                Err(f) => test.fail(f.message())
+        Err(f) => test.fail(f.message())
+
+// ── sizes that do not fit an Int ────────────────────────────────────
+
+fn overflowed(r: Result<Int, GgufFault>) -> Bool
+    match r
+        Err(GgufUnsignedOverflow(_, _)) => true
+        Err(_)                          => false
+        Ok(_)                           => false
+
+@test
+fn test_a_tensor_whose_size_overflows_is_a_typed_fault_not_a_panic() [io]
+    let big = GgufTensorInfo { name: "w", dims: [4096, 4294967296, 4294967296],
+                               kind: GgufF32, offset: 0 }
+    test.assert(overflowed(ggufinfo.validate(big, 32)))
+    test.assert(overflowed(ggufinfo.tensor_bytes(big)))
+
+@test
+fn test_a_row_whose_size_overflows_is_a_typed_fault_not_a_panic() [io]
+    test.assert(overflowed(ggufquant.row_bytes(GgufF32, "w", 4611686018427387904)))
+
+@test
+fn test_an_offset_that_overflows_is_a_typed_fault_not_a_panic() [io]
+    let t = GgufTensorInfo { name: "w", dims: [4], kind: GgufF32,
+                             offset: 9223372036854775800 }
+    test.assert(overflowed(ggufinfo.data_bytes([t], 32)))
+    match ggufinfo.tensor_range(t, 9223372036854775000)
+        Err(GgufUnsignedOverflow(_, _)) => test.assert(true)
+        _                               => test.fail("an offset past the Int range was believed")
+
+@test
+fn test_a_row_index_that_overflows_is_a_typed_fault_not_a_panic() [io]
+    let t = GgufTensorInfo { name: "w", dims: [4, 4], kind: GgufF32, offset: 0 }
+    match ggufinfo.row_range(t, 0, 9223372036854775000)
+        Err(GgufUnsignedOverflow(_, _)) => test.assert(true)
+        _                               => test.fail("a row index past the Int range was believed")
+
+@test
+fn test_a_block_index_that_overflows_is_a_typed_fault_not_a_panic() [io]
+    match ggufquant.block_range(GgufF32, 0, 9223372036854775000)
+        Err(GgufUnsignedOverflow(_, _)) => test.assert(true)
+        _                               => test.fail("a block index past the Int range was believed")
+
+@test
+fn test_the_summary_counts_saturate_rather_than_trap() [io]
+    let big = GgufTensorInfo { name: "w", dims: [4096, 4294967296, 4294967296],
+                               kind: GgufF32, offset: 0 }
+    test.assert(ggufinfo.element_count(big) == 9223372036854775807)
+    test.assert(ggufinfo.row_count(big) == 9223372036854775807)
+
+@test
+fn test_aligning_an_offset_near_the_ceiling_is_a_typed_fault() [io]
+    match ggufhdr.align_up(9223372036854775800, 32)
+        Err(GgufUnsignedOverflow(_, _)) => test.assert(true)
+        _                               => test.fail("an offset that cannot be aligned was believed")

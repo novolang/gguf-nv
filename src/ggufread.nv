@@ -2,8 +2,6 @@
 // package: a state machine that ASKS for byte ranges and is ANSWERED
 // with them, plus the two conveniences over it.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE PROBLEM THIS SHAPE SOLVES.  A `core` package may not read a file,
 // and a GGUF's index cannot be read in one go: nothing in the format
 // records where the metadata table ends.  A reader learns that only by
@@ -56,6 +54,33 @@
 // every tensor's bytes are a `GgufRange` the caller reads itself.  That
 // is the whole point of the package, and the reason it is under a
 // megabyte of work to open a model that is forty thousand times that.
+//
+// WORKAROUND — a `Str` is not allocated before a check that can return.
+//
+// `kv_at` reads the value before it allocates the key's `Str`,
+// `kv_taken` resolves the alignment before it slices the item's tail,
+// and `tensor_at` builds the name after the last check — the opposite of
+// the order the file is laid out in, in all three.  They are written
+// that way for the compiler and not for the reader: on the installed
+// toolchain a heap local whose
+// last use the tail moves into the answer is NEVER RELEASED when an
+// earlier branch leaves the function, so a hostile file — the dimension
+// and the offset with their top bits set, a UINT64 that does not fit —
+// leaked one `Str` per refusal and `novo test` exited 23 on a suite
+// whose every verdict was green.  Filed as `memory-perceus/
+// an-early-return-skips-the-release-of-a-call-bound-local-the-tail-moves`
+// (fixed_in 0.20.3 — a closed filing is not a fixed toolchain, and this
+// package supports `>= 0.20.2`).  All three spellings may be put back
+// the way the file is laid out when the floor rises past the fix; the
+// fixtures that catch a regression are in `tests/ggufwire_tests.nv`.
+
+use ggufhdr
+use ggufinfo
+use ggufmeta
+use ggufquant
+use ggufrange
+use ggufval
+use gguferr
 
 // Everything a GGUF says about itself, with none of its weights.
 //
@@ -80,6 +105,488 @@ pub struct GgufIndex
     // `ggufinfo.tensor_range` takes.
     data_at: Int
 
+// The most bytes one metadata item or one tensor-info entry may reach.
+//
+// Every length in the format is a u64, and a hostile or truncated file
+// will claim an enormous one.  A reader that asked its host for those
+// bytes would be asking for a buffer no machine has, so an item past
+// this is refused before anything is asked for: the answer is
+// `GgufCountOverflow` with the number, and the host never sees it.
+fn max_item_bytes() -> Int
+    1073741824
+
+// One unsigned integer of `width` bytes at `off`, in the file's own
+// byte order.
+//
+// Every number in the format goes through here — the type tags, the
+// counts, the dimensions, the offsets — because a `_be_at` and a
+// `_le_at` call at each of two dozen sites is two dozen chances to
+// write the wrong one.  The caller checks the bytes are there first,
+// so the absent answer below is the one it has already ruled out.
+fn uint_at(b: Bytes, off: Int, width: Int, order: GgufByteOrder) -> Result<Int, GgufFault>
+    let big = ggufhdr.order_name(order) == "big-endian"
+    let got = if width == 1
+        bytes.byte_at(b, off)
+    else if width == 2
+        if big
+            bytes.u16_be_at(b, off)
+        else
+            bytes.u16_le_at(b, off)
+    else if width == 4
+        if big
+            bytes.u32_be_at(b, off)
+        else
+            bytes.u32_le_at(b, off)
+    else
+        if big
+            bytes.u64_be_at(b, off)
+        else
+            bytes.u64_le_at(b, off)
+    match got
+        Some(n) => Ok(n)
+        // cov: skip — every caller slices the bytes it asks for first
+        None    => Err(GgufTruncated(off, width, bytes.len(b)))
+
+// `n` read as a two's-complement integer of `bits` bits.
+//
+// GGUF writes metadata integers as words and the type is what makes the
+// top bit a sign, so a reader that took them all as magnitudes would
+// report a `temperature` of 18,446,744,073,709,551,000 for a file that
+// meant -1.
+fn sign_extend(n: Int, bits: Int) -> Int
+    if bits < 64 and n >= (1 << (bits - 1))
+        return n - (1 << bits)
+    n
+
+// The float a 32-bit IEEE 754 pattern holds, widened to novo-lang's
+// `Float`.
+//
+// Exact, subnormals included: every binary32 value is a binary64 value,
+// so no metadata number changes when it is read and compared against
+// the number that wrote it.
+fn wide32(raw: Int) -> Float
+    let sign = bits.shr(raw, 31) << 63
+    let e = bits.shr(raw, 23) & 0xFF
+    var m = raw & 0x7FFFFF
+    if e == 0xFF
+        return float.from_bits(sign | (0x7FF << 52) | (m << 29))
+    if e == 0
+        if m == 0
+            return float.from_bits(sign)
+        // A subnormal: shift the fraction up until its leading one is
+        // the implicit bit, and the exponent counts the shifts down.
+        var shift = 0
+        var k = 0
+        while k < 23
+            if (m & 0x800000) == 0
+                m = m << 1
+                shift = shift + 1
+            k = k + 1
+        return float.from_bits(sign | ((1 - 127 - shift + 1023) << 52) | ((m & 0x7FFFFF) << 29))
+    float.from_bits(sign | ((e - 127 + 1023) << 52) | (m << 29))
+
+// How far an item in one of the two tables has been read.
+//
+// The two answers a scan gives, and the reader's whole protocol: either
+// the item is complete, or it is `total` bytes long in all and some of
+// them have not arrived.  `used` and `total` are both measured from the
+// item's first byte; the caller holds the item's start and adds.
+//
+// The scan is a function of the bytes and nothing else, so walking an
+// item is one rescan per answered ask and never a second parse of an
+// item the reader already took in.
+enum ItemScan
+    // The item is complete and occupies `used` bytes.
+    ItemDone(used: Int)
+    // The item is `total` bytes long in all.
+    ItemNeed(total: Int)
+
+// A value of a fixed width at `pos`: the bytes and nothing else.
+fn scan_fixed(b: Bytes, pos: Int, kind: GgufValueType) -> Result<ItemScan, GgufFault>
+    let end = pos + ggufval.scalar_width(kind)
+    if bytes.len(b) < end
+        return Ok(ItemNeed(end))
+    Ok(ItemDone(end))
+
+// A value whose kind is already known, at `pos`, with no type tag in
+// front of it: the body of an array's element, and what a tag leads to.
+fn scan_bare(b: Bytes, pos: Int, kind: GgufValueType, order: GgufByteOrder, width: Int,
+             depth: Int) -> Result<ItemScan, GgufFault>
+    match kind
+        GgufTypeString =>
+            let end = pos + width
+            if bytes.len(b) < end
+                return Ok(ItemNeed(end))
+            // The length field itself is the number that decides how
+            // much more there is — and the number a hostile file makes
+            // enormous, so it is refused here, before the ask.
+            let n = uint_at(b, pos, width, order)!
+            if n < 0 or n > max_item_bytes()
+                return Err(GgufCountOverflow("string length", n))
+            let stop = end + n
+            if bytes.len(b) < stop
+                return Ok(ItemNeed(stop))
+            Ok(ItemDone(stop))
+        GgufTypeArray  => scan_array(b, pos, order, width, depth)
+        // Every other kind is one of the eleven widths: an integer, a
+        // float or a flag.
+        _              => scan_fixed(b, pos, kind)
+
+// An array at `pos`: the element type, the count, then the items.
+//
+// The count is the other number a file gets to choose, and it is the
+// reason this scan never loops over elements it has not got the bytes
+// for: a fixed-width array is one multiplication, and an array of
+// strings is one ask per length field — which is what the format
+// charges, since it records no total anywhere.
+fn scan_array(b: Bytes, pos: Int, order: GgufByteOrder, width: Int,
+              depth: Int) -> Result<ItemScan, GgufFault>
+    let d = depth + 1
+    if d > ggufval.max_array_depth()
+        // An array's element type may be ARRAY and nothing in the
+        // format bounds the nesting, so this is the one recursion a
+        // file could drive into a stack overflow.
+        return Err(GgufArrayTooDeep(d))
+    if bytes.len(b) < pos + 4
+        return Ok(ItemNeed(pos + 4))
+    let kind = ggufval.value_type_of_code(uint_at(b, pos, 4, order)!)!
+    let count_at = pos + 4
+    if bytes.len(b) < count_at + width
+        return Ok(ItemNeed(count_at + width))
+    let count = uint_at(b, count_at, width, order)!
+    if count < 0
+        return Err(GgufCountOverflow("array count", count))
+    let at = count_at + width
+    if ggufval.is_fixed_width(kind)
+        // One multiplication rather than one ask per element: an array
+        // of 32,000 INT32 token types is one ask, not 32,000.  The
+        // division is the overflow check — a count whose product would
+        // run past what a signed 64-bit integer holds is refused here
+        // instead of wrapping negative and reading as a small array.
+        let unit = ggufval.scalar_width(kind)
+        if count > (max_item_bytes() - at) / unit
+            return Err(GgufCountOverflow("array bytes", count))
+        let end = at + count * unit
+        if bytes.len(b) < end
+            return Ok(ItemNeed(end))
+        return Ok(ItemDone(end))
+    var here = at
+    var i = 0
+    while i < count
+        match scan_bare(b, here, kind, order, width, d)!
+            ItemNeed(total) =>
+                return Ok(ItemNeed(total))
+            ItemDone(end)   =>
+                here = end
+        i = i + 1
+    Ok(ItemDone(here))
+
+// A tagged value at `pos`: four bytes of type, then the value.
+//
+// A code outside 0 through 12 stops here, which is where the closed set
+// of value types is enforced: a file that says 13 is malformed rather
+// than one this reader can walk two keys further into.
+fn scan_value(b: Bytes, pos: Int, order: GgufByteOrder, width: Int,
+              depth: Int) -> Result<ItemScan, GgufFault>
+    if bytes.len(b) < pos + 4
+        return Ok(ItemNeed(pos + 4))
+    let kind = ggufval.value_type_of_code(uint_at(b, pos, 4, order)!)!
+    scan_bare(b, pos + 4, kind, order, width, depth)
+
+// One metadata entry at the front of `b`: a key length, a key, a value.
+fn scan_kv(b: Bytes, order: GgufByteOrder, width: Int) -> Result<ItemScan, GgufFault>
+    if bytes.len(b) < width
+        return Ok(ItemNeed(width))
+    let n = uint_at(b, 0, width, order)!
+    if n < 0 or n > max_item_bytes()
+        return Err(GgufCountOverflow("metadata key", n))
+    let val_at = width + n
+    match scan_value(b, val_at, order, width, 0)!
+        ItemNeed(total) => Ok(ItemNeed(total))
+        ItemDone(end)   => Ok(ItemDone(end))
+
+// One tensor-info entry at the front of `b`: a name, a rank, the
+// dimensions, the type and the offset.
+fn scan_tensor(b: Bytes, order: GgufByteOrder, width: Int) -> Result<ItemScan, GgufFault>
+    if bytes.len(b) < width
+        return Ok(ItemNeed(width))
+    let n = uint_at(b, 0, width, order)!
+    if n < 0 or n > max_item_bytes()
+        return Err(GgufCountOverflow("tensor name", n))
+    let rank_at = width + n
+    if bytes.len(b) < rank_at + 4
+        return Ok(ItemNeed(rank_at + 4))
+    let rank = uint_at(b, rank_at, 4, order)!
+    if rank < 1 or rank > ggufinfo.max_rank()
+        // The entry is one dimension long per rank, so an entry whose
+        // rank this package will not read has no end to ask for — and
+        // a rank of four billion would be an ask no host could answer.
+        return Err(GgufBadRank(bytes.to_str(bytes.slice(b, width, rank_at)), rank))
+    let end = rank_at + 4 + rank * width + 4 + 8
+    if bytes.len(b) < end
+        return Ok(ItemNeed(end))
+    Ok(ItemDone(end))
+
+// The number a value of a known integer kind holds, sign-extended when
+// the type is signed.
+fn int_value(b: Bytes, pos: Int, kind: GgufValueType,
+             order: GgufByteOrder) -> Result<Int, GgufFault>
+    let w = ggufval.scalar_width(kind)
+    let raw = uint_at(b, pos, w, order)!
+    if ggufval.is_unsigned_type(kind)
+        // A UINT64 with its top bit set has no faithful `Int`, and a
+        // wrapped answer is exactly what this fault exists to report.
+        if w == 8 and raw < 0
+            return Err(GgufUnsignedOverflow("uint64 value", 64))
+        return Ok(raw)
+    Ok(sign_extend(raw, w * 8))
+
+// The value at `pos`, with `kind` already known and no tag at `pos`.
+//
+// The inverse of `ggufwrite`'s `put_value` down to the widths, and the
+// half of the reader that does not care how the bytes arrived.
+fn bare_at(b: Bytes, pos: Int, kind: GgufValueType, order: GgufByteOrder,
+           width: Int) -> Result<(GgufValue, Int), GgufFault>
+    match kind
+        GgufTypeString  =>
+            let n = uint_at(b, pos, width, order)!
+            let from = pos + width
+            // The bytes are taken as they are: a `Str` is an `Str`, and
+            // a name the file wrote is the name the file wrote.
+            Ok((GgufText(bytes.to_str(bytes.slice(b, from, from + n))), from + n))
+        GgufTypeArray   =>
+            let ekind = ggufval.value_type_of_code(uint_at(b, pos, 4, order)!)!
+            let count = uint_at(b, pos + 4, width, order)!
+            var items: [GgufValue] = []
+            var at = pos + 4 + width
+            var i = 0
+            while i < count
+                let one = bare_at(b, at, ekind, order, width)!
+                items = list.push(items, one.0)
+                at = one.1
+                i = i + 1
+            Ok((GgufList(ekind, items), at))
+        GgufTypeBool    => Ok((GgufFlag((bytes.byte_at(b, pos) ?? 0) != 0), pos + 1))
+        GgufTypeFloat32 => Ok((GgufReal(kind, wide32(uint_at(b, pos, 4, order)!)), pos + 4))
+        GgufTypeFloat64 => Ok((GgufReal(kind, float.from_bits(uint_at(b, pos, 8, order)!)), pos + 8))
+        GgufTypeUint8   => Ok((GgufNum(kind, int_value(b, pos, kind, order)!), pos + 1))
+        GgufTypeInt8    => Ok((GgufNum(kind, int_value(b, pos, kind, order)!), pos + 1))
+        GgufTypeUint16  => Ok((GgufNum(kind, int_value(b, pos, kind, order)!), pos + 2))
+        GgufTypeInt16   => Ok((GgufNum(kind, int_value(b, pos, kind, order)!), pos + 2))
+        GgufTypeUint32  => Ok((GgufNum(kind, int_value(b, pos, kind, order)!), pos + 4))
+        GgufTypeInt32   => Ok((GgufNum(kind, int_value(b, pos, kind, order)!), pos + 4))
+        GgufTypeUint64  => Ok((GgufNum(kind, int_value(b, pos, kind, order)!), pos + 8))
+        GgufTypeInt64   => Ok((GgufNum(kind, int_value(b, pos, kind, order)!), pos + 8))
+
+// The tagged value at `pos`, and where the next thing after it starts.
+fn value_at(b: Bytes, pos: Int, order: GgufByteOrder,
+            width: Int) -> Result<(GgufValue, Int), GgufFault>
+    let kind = ggufval.value_type_of_code(uint_at(b, pos, 4, order)!)!
+    bare_at(b, pos + 4, kind, order, width)
+
+// The metadata entry at the front of `b`, which `scan_kv` has already
+// found the end of.
+fn kv_at(b: Bytes, order: GgufByteOrder, width: Int) -> Result<GgufKv, GgufFault>
+    let n = uint_at(b, 0, width, order)!
+    // The value is read BEFORE the key's `Str` is allocated, and not for
+    // the order's sake: the `!` below is an early exit, and a heap local
+    // live at one whose last use the tail moves is never released on the
+    // installed toolchain — see the workaround note at the head of this
+    // file.
+    let (value, _end) = value_at(b, width + n, order, width)!
+    let key = bytes.to_str(bytes.slice(b, width, width + n))
+    Ok(GgufKv { key: key, value: value })
+
+// The tensor-info entry at the front of `b`, which `scan_tensor` has
+// already found the end of.
+fn tensor_at(b: Bytes, order: GgufByteOrder, width: Int) -> Result<GgufTensorInfo, GgufFault>
+    let n = uint_at(b, 0, width, order)!
+    let name_at = width
+    let rank_at = name_at + n
+    let rank = uint_at(b, rank_at, 4, order)!
+    var dims: [Int] = []
+    var at = rank_at + 4
+    var i = 0
+    while i < rank
+        let d = uint_at(b, at, width, order)!
+        if d < 0
+            return Err(GgufUnsignedOverflow("tensor dimension", 64))
+        dims = list.push(dims, d)
+        at = at + width
+        i = i + 1
+    let kind = ggufquant.type_of_code(uint_at(b, at, 4, order)!)!
+    let offset = uint_at(b, at + 4, 8, order)!
+    if offset < 0
+        return Err(GgufUnsignedOverflow("tensor offset", 64))
+    // The name is built LAST, after every check that can return, and not
+    // for the order's sake: this is the same workaround as `kv_at`'s,
+    // noted at the head of this file.
+    let name = bytes.to_str(bytes.slice(b, name_at, name_at + n))
+    Ok(GgufTensorInfo { name: name, dims: dims, kind: kind, offset: offset })
+
+// The reader that wants the rest of the item at `base`: `held` bytes of
+// it have arrived and it is `total` bytes long in all.
+//
+// `pending` is the whole of what has arrived — not the shortfall — so
+// that the rescan after the answer sees the item from its first byte.
+fn want_more(r: GgufReader, base: Int, held: Bytes, total: Int) -> GgufReader
+    GgufReader { stage: r.stage,
+                 want: ggufrange.range(base + bytes.len(held), total - bytes.len(held)),
+                 header: r.header, entries: r.entries[:], tensors: r.tensors[:],
+                 alignment: r.alignment, pending: held }
+
+// The reader that has stopped at `at`, with `rest` the bytes past the
+// end of the index it happened to be holding.
+fn want_done(r: GgufReader, at: Int, rest: Bytes) -> GgufReader
+    GgufReader { stage: 3, want: ggufrange.range(at, 0), header: r.header,
+                 entries: r.entries[:], tensors: r.tensors[:], alignment: r.alignment,
+                 pending: rest }
+
+// The header taken from the probe's bytes.
+//
+// `held` is the twenty-four the ask named and nothing else, which is
+// why this can be one call and not a second state machine: the header
+// is the format's one fixed-size item, and the version inside it says
+// how much of the probe was the header and how much is the first table.
+fn header_stage(r: GgufReader, held: Bytes) -> Result<GgufReader, GgufFault>
+    let h = ggufhdr.parse_header(held)!
+    let at = ggufhdr.header_bytes(h.version)!
+    // Whatever the probe carried past the header — eight bytes for
+    // version 1, four for version 2, none for version 3 — is the head
+    // of the table that follows.  It is kept, because asking for it
+    // again would be an ask for bytes that have already been answered,
+    // and the range the reader wants never goes backwards.
+    let rest = bytes.slice(held, at, bytes.len(held))
+    var stage = 3
+    if h.metadata_count > 0
+        stage = 1
+    else if h.tensor_count > 0
+        stage = 2
+    let next = GgufReader { stage: stage, want: ggufrange.range(at, 0), header: Some(h),
+                            entries: [], tensors: [], alignment: ggufhdr.default_alignment(),
+                            pending: rest }
+    if stage == 3
+        return Ok(next)
+    table_stage(next, h, at, rest)
+
+// One metadata entry taken in, with the alignment resolved when it was
+// the file's last.
+//
+// The alignment is read from the completed table rather than guessed at:
+// every tensor offset from here on is a multiple of it, and a reader
+// that assumed thirty-two for a file that said sixty-four would answer
+// ranges for a different model.
+fn kv_taken(r: GgufReader, h: GgufHeader, width: Int, base: Int, held: Bytes,
+            used: Int) -> Result<(GgufReader, Int), GgufFault>
+    let kv = kv_at(held, h.order, width)!
+    var entries = r.entries[:]
+    entries = list.push(entries, kv)
+    // The table's alignment is resolved, and the file refused, BEFORE
+    // the rest of the item is sliced: a file whose `general.alignment`
+    // is not a power of two is not a file this reader takes a step
+    // further into, and the refusal costs the reader nothing it then
+    // has to let go of.  Slicing first and refusing after left one
+    // leaked object per refused file — the slice, live at the `!` that
+    // answers the fault — with every verdict green and `the run
+    // leaked`, exit 23.  The shape is the head-of-file WORKAROUND's —
+    // `memory-perceus/
+    // an-early-return-skips-the-release-of-a-call-bound-local-the-tail-moves`,
+    // fixed_in 0.20.3 — and the two lines go back in their old order
+    // when the manifest floor rises past the fix.
+    var stage = r.stage
+    var alignment = r.alignment
+    if not list.len(entries) < h.metadata_count
+        alignment = ggufmeta.alignment(ggufmeta.of_entries(entries))!
+        stage = 3
+        if h.tensor_count > 0
+            stage = 2
+    let at = base + used
+    let rest = bytes.slice(held, used, bytes.len(held))
+    let next = GgufReader { stage: stage, want: ggufrange.range(at, 0), header: r.header,
+                            entries: entries, tensors: r.tensors[:], alignment: alignment,
+                            pending: rest }
+    Ok((next, at))
+
+// One tensor-info entry taken in.
+fn tensor_taken(r: GgufReader, h: GgufHeader, width: Int, base: Int, held: Bytes,
+                used: Int) -> Result<(GgufReader, Int), GgufFault>
+    let info = tensor_at(held, h.order, width)!
+    var tensors = r.tensors[:]
+    tensors = list.push(tensors, info)
+    let at = base + used
+    let rest = bytes.slice(held, used, bytes.len(held))
+    var next = GgufReader { stage: r.stage, want: ggufrange.range(at, 0), header: r.header,
+                            entries: r.entries[:], tensors: tensors, alignment: r.alignment,
+                            pending: rest }
+    if not list.len(tensors) < h.tensor_count
+        next = want_done(next, at, rest)
+    Ok((next, at))
+
+// A table walked as far as the bytes in hand go.
+//
+// Every item the bytes complete is parsed, and the reader is left
+// wanting the rest of the one they do not — which is the ask the host
+// answers next.  `base` is where the item being walked starts and
+// `held` is what has arrived of it.
+fn table_stage(r0: GgufReader, h: GgufHeader, base0: Int,
+               held0: Bytes) -> Result<GgufReader, GgufFault>
+    if r0.stage != 1 and r0.stage != 2
+        // Not a table stage.  `reader` and `offer` never produce one —
+        // the fields are public, so a caller can spell it — and there
+        // is no table to walk, so the index ends where the bytes in
+        // hand do rather than a caller's loop asking for ever.
+        return Ok(want_done(r0, base0 + bytes.len(held0), held0))
+    let width = ggufhdr.count_width(h.version)!
+    var r = r0
+    var base = base0
+    // A copy of the caller's bytes rather than a second name for them:
+    // the loop below moves the window over the item it is walking, and
+    // `bytes.slice` hands back a fresh buffer at every step, so the
+    // only way to hold them across an iteration is to own them.
+    var held = bytes.clone(held0)
+    var going = true
+    while going
+        // The stage is the word for which table is being walked, and
+        // the two tables' items are the two scans.
+        //
+        // The unwrap is OUTSIDE the `if`, and it has to be: a postfix
+        // `!` in BOTH branches of one `if`-expression strands the
+        // payload it unwraps — every verdict green and `the run leaked`
+        // — where the same unwrap on the binding is clean.  The filing
+        // is `memory-perceus/a-postfix-unwrap-in-both-branches-of-one-if-expression-leaks-the-payload`.
+        let scanned = if r.stage == 1
+            scan_kv(held, h.order, width)
+        else
+            scan_tensor(held, h.order, width)
+        let step = scanned!
+        match step
+            ItemNeed(total) =>
+                r = want_more(r, base, held, total)
+                going = false
+            ItemDone(used)  =>
+                // The same unwrap-outside-the-`if` as above, for the
+                // same leak: this one answers a tuple, so the payload
+                // stranded here is the whole pair.
+                let pair = if r.stage == 1
+                    kv_taken(r, h, width, base, held, used)
+                else
+                    tensor_taken(r, h, width, base, held, used)
+                let taken = pair!
+                r = taken.0
+                base = taken.1
+                // The window's bytes are the reader's own `pending`: the
+                // answer carries the rest of the item once, inside the
+                // reader, and not a second time beside it.  Carrying the
+                // same cell twice leaked one object per item — every
+                // verdict green and `the run leaked`, exit 23 — and the
+                // reduction for it is still outstanding.
+                held = bytes.clone(r.pending)
+                // The metadata table may have just completed, which
+                // moves the reader into the tensor table with the bytes
+                // it is already holding.
+                going = r.stage == 1 or r.stage == 2
+    Ok(r)
+
 // A reader positioned at byte 0 of a file it has not seen.
 //
 // ```novo
@@ -90,7 +597,11 @@ pub struct GgufIndex
 //     println("${ggufread.need(r).len}")
 // ```
 pub fn reader() -> GgufReader
-    todo("gguf-nv.ggufread.reader")
+    // The first ask is the header probe, which is the only read that
+    // always has an answer: twenty-four bytes, whatever the version.
+    GgufReader { stage: 0, want: ggufhdr.probe_range(), header: None, entries: [],
+                 tensors: [], alignment: ggufhdr.default_alignment(),
+                 pending: bytes.zeros(0) }
 
 // The reader's state: what it has parsed and where it is.
 //
@@ -116,6 +627,16 @@ pub struct GgufReader
     // The file's alignment, resolved once the metadata table is
     // complete.  `ggufhdr.default_alignment` until then.
     alignment: Int
+    // The bytes of the item being walked that have already been
+    // offered, waiting for the rest of it.  Empty between items.
+    //
+    // A field of its own because the format records no table length: an
+    // item's size is known only once its length fields have been read,
+    // so a reader that could not hold a part of one would have to ask
+    // for a whole item at a time — an ask a host cannot serve without
+    // reading past the end of the index, and the one read a sequential
+    // source cannot take back.
+    pending: Bytes
 
 // The range the host must read and hand back.
 //
@@ -124,7 +645,7 @@ pub struct GgufReader
 // and a host reading a file can serve it as one `pread`.  The empty
 // range when the reader is done.
 pub fn need(r: GgufReader) -> GgufRange
-    todo("gguf-nv.ggufread.need")
+    r.want
 
 // Answer the ask, and get the reader that has taken it in.
 //
@@ -139,11 +660,30 @@ pub fn need(r: GgufReader) -> GgufRange
 // over-reads should trim rather than have this package guess where the
 // trim was.
 pub fn offer(r: GgufReader, chunk: Bytes) -> Result<GgufReader, GgufFault>
-    todo("gguf-nv.ggufread.offer")
+    if is_done(r)
+        // A finished reader has nothing to ask for, so the empty chunk
+        // is the only answer it can take.
+        if bytes.len(chunk) == 0
+            return Ok(r)
+        return Err(GgufTruncated(r.want.at, 0, bytes.len(chunk)))
+    if bytes.len(chunk) != r.want.len
+        // Short and long are one refusal: a host that handed back a
+        // different number of bytes than it was asked for has left the
+        // reader no position it can trust.
+        return Err(GgufTruncated(r.want.at, r.want.len, bytes.len(chunk)))
+    // The item being walked, with the answer appended.  What `pending`
+    // holds came with an earlier answer and has not been parsed yet.
+    let held = bytes.concat([r.pending, chunk])
+    match r.header
+        // No header means byte 0 means the probe.
+        None    => header_stage(r, held)
+        Some(h) =>
+            // The item starts where the bytes already held begin.
+            table_stage(r, h, r.want.at - bytes.len(r.pending), held)
 
 // Whether the index is complete.
 pub fn is_done(r: GgufReader) -> Bool
-    todo("gguf-nv.ggufread.is_done")
+    r.stage == 3
 
 // Which stage the reader is in, as a word: "header", "metadata",
 // "tensors" or "done".
@@ -151,15 +691,21 @@ pub fn is_done(r: GgufReader) -> Bool
 // For a progress line.  `entries_seen` and `tensors_seen` are the
 // numbers beside it.
 pub fn stage_name(r: GgufReader) -> Str
-    todo("gguf-nv.ggufread.stage_name")
+    if r.stage == 0
+        return "header"
+    if r.stage == 1
+        return "metadata"
+    if r.stage == 2
+        return "tensors"
+    "done"
 
 // How many metadata entries have been parsed.
 pub fn entries_seen(r: GgufReader) -> Int
-    todo("gguf-nv.ggufread.entries_seen")
+    list.len(r.entries)
 
 // How many tensor-info entries have been parsed.
 pub fn tensors_seen(r: GgufReader) -> Int
-    todo("gguf-nv.ggufread.tensors_seen")
+    list.len(r.tensors)
 
 // The index, once the reader is done.
 //
@@ -167,7 +713,22 @@ pub fn tensors_seen(r: GgufReader) -> Int
 // there is no half-index worth handing over, and a caller that asked
 // early has a bug in its loop rather than a partial answer.
 pub fn index_of(r: GgufReader) -> Result<GgufIndex, GgufFault>
-    todo("gguf-nv.ggufread.index_of")
+    if not is_done(r)
+        // Where it stopped: an index half read is not an answer, and
+        // the position is the fault's whole content.
+        return Err(GgufTruncated(r.want.at, r.want.len, 0))
+    match r.header
+        Some(h) =>
+            // `want.at` is where the last table ended, which is the end
+            // of the index — the range `index_range` answers and the
+            // number every tensor range is measured from once it is
+            // rounded up to the alignment.
+            Ok(GgufIndex { header: h, meta: ggufmeta.of_entries(r.entries),
+                           tensors: r.tensors[:], alignment: r.alignment,
+                           data_at: ggufhdr.align_up(r.want.at, r.alignment)! })
+        // A reader with no header has not been given its first
+        // twenty-four bytes, whatever else its fields say.
+        None    => Err(GgufTruncated(0, ggufhdr.probe_range().len, 0))
 
 // The index out of a file the caller already holds entirely.
 //
@@ -186,7 +747,14 @@ pub fn index_of(r: GgufReader) -> Result<GgufIndex, GgufFault>
 //         Err(f) => println(f.message())
 // ```
 pub fn parse_index(image: Bytes) -> Result<GgufIndex, GgufFault>
-    todo("gguf-nv.ggufread.parse_index")
+    var r = reader()
+    while not is_done(r)
+        // The host written as a slice: the ask is cut out of the image
+        // and handed straight back.  A file that ends early is the
+        // slice's own `GgufTruncated`, which is the same fault a host
+        // that read fewer bytes would have produced.
+        r = offer(r, ggufrange.slice(image, need(r))!)!
+    index_of(r)
 
 // The index read from the front of a sequential source.
 //
@@ -204,14 +772,42 @@ pub fn parse_index(image: Bytes) -> Result<GgufIndex, GgufFault>
 // positioned there, so the caller's next read is the padding before
 // the data blob — `GgufIndex.data_at` says how much.
 pub fn read_index<S: Read[e]>(src: S) -> Result<GgufIndex, GgufFault> [e]
-    todo("gguf-nv.ggufread.read_index")
+    var r = reader()
+    var held = bytes.zeros(0)
+    var at = 0
+    var want = 0
+    while not is_done(r)
+        let ask = need(r)
+        at = ask.at
+        want = ask.len
+        while bytes.len(held) < want
+            match src.read(want - bytes.len(held))
+                Err(_)    =>
+                    // A source that failed and a source that ended are
+                    // one answer here: the bytes are not coming, and
+                    // the index stops where they stopped.
+                    return Err(GgufTruncated(at, want, bytes.len(held)))
+                Ok(chunk) =>
+                    if bytes.len(chunk) == 0
+                        return Err(GgufTruncated(at, want, bytes.len(held)))
+                    // Concatenated rather than kept in a list because
+                    // an ask is one key, one value or one length field:
+                    // a source that answers it in several reads is
+                    // rare, and the copy is proportional to the ask.
+                    held = bytes.concat([held, chunk])
+        r = offer(r, held)!
+        held = bytes.zeros(0)
+    index_of(r)
 
 // The whole index's byte range: from 0 to where the data blob starts.
 //
 // What a caller copying a model's index into a manifest reads, and
 // what `ggufwrite.index_bound` sizes a rewrite against.
 pub fn index_range(ix: GgufIndex) -> GgufRange
-    todo("gguf-nv.ggufread.index_range")
+    // From byte 0, because that is where a file's index is: the header,
+    // the metadata table, the tensor-info table and the padding between
+    // the last of them and the data blob.
+    ggufrange.range(0, ix.data_at)
 
 // A named tensor's bytes, as a range counted from byte 0.
 //
@@ -234,7 +830,11 @@ pub fn index_range(ix: GgufIndex) -> GgufRange
 //                 Err(f) => println(f.message())
 // ```
 pub fn tensor_range(ix: GgufIndex, name: Str) -> Result<GgufRange, GgufFault>
-    todo("gguf-nv.ggufread.tensor_range")
+    match ggufinfo.find(ix.tensors, name)
+        // The same fault a missing metadata key raises, because to a
+        // caller the two failures are the same sentence.
+        None       => Err(GgufKeyNotFound(name))
+        Some(info) => ggufinfo.tensor_range(info, ix.data_at)
 
 // The data blob's range, given the file's total length.
 //
@@ -244,7 +844,13 @@ pub fn tensor_range(ix: GgufIndex, name: Str) -> Result<GgufRange, GgufFault>
 // streaming a download gets an answer it cannot accidentally treat as
 // a bound.
 pub fn data_range(ix: GgufIndex, total: Int) -> GgufRange
-    todo("gguf-nv.ggufread.data_range")
+    if total < 0
+        // A length that is not known answers a length of -1, which
+        // `range_fits` refuses against any total — so a caller
+        // streaming a download cannot mistake it for a bound and read
+        // past what it has.
+        return ggufrange.range(ix.data_at, -1)
+    ggufrange.range(ix.data_at, total - ix.data_at)
 
 // Check the index against itself, and answer how many bytes the data
 // blob accounts for.
@@ -253,4 +859,14 @@ pub fn data_range(ix: GgufIndex, total: Int) -> GgufRange
 // and the call a loader should make once before it trusts a single
 // range.  Pass the file's total length, or -1 when it is not known.
 pub fn check_index(ix: GgufIndex, total: Int) -> Result<Int, GgufFault>
-    todo("gguf-nv.ggufread.check_index")
+    if total >= 0 and total < ix.data_at
+        // A file smaller than its own index, which is the commonest
+        // truncated download there is and the one case this call
+        // cannot leave to `check_layout`: the blob's length would come
+        // out negative there, and a negative length is that function's
+        // word for "not known" — an answer this file's length is not.
+        // It is refused here, before a single tensor range is trusted.
+        return Err(GgufTruncated(ix.data_at, ix.data_at - total, total))
+    // The blob's length, or -1 when the file's is not known — which
+    // `check_layout` reads as "skip the fits check and keep the rest".
+    ggufinfo.check_layout(ix.tensors, ix.alignment, data_range(ix, total).len)

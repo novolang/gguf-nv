@@ -3,9 +3,6 @@
 // types, the architecture-scoped key names, the tensor-info table's
 // ranges, the request/range reader, and the writer's round trip.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: gguf-nv.<module>.<fn>`.
-//
 // WHERE THE NUMBERS COME FROM.  The GGUF specification, which fixes all
 // of it: the four-character magic, the version field, the two counts,
 // the thirteen value type codes in order, the string-as-length-and-bytes
@@ -19,12 +16,13 @@
 // because a version whose low sixteen bits are zero was read backwards.
 // The suite asserts that rule directly, on 3 and on 0x03000000.
 //
-// A REAL CHECKPOINT IS THE ORACLE and it arrives beside this file as a
-// generated run when the bodies land: a handful of small published
-// GGUFs read with `gguf-py` and with this package, every key, every
-// tensor offset and every size compared. The bytes assembled below are
-// assembled from the field definitions, and the suite says so rather
-// than implying a provenance it does not have.
+// A REAL CHECKPOINT IS THE ORACLE, and no such run is checked in beside
+// this file: a handful of small published GGUFs read with `gguf-py` and
+// with this package, every key, every tensor offset and every size
+// compared, is the comparison this suite wants and does not yet have.
+// The bytes assembled below are assembled from the field definitions,
+// and the suite says so rather than implying a provenance it does not
+// have.
 
 use std.test
 use std.bytes
@@ -51,7 +49,7 @@ fn test_the_magic_is_four_characters_and_never_a_number_to_swap() [io]
 
     test.case("and a file that starts with them is a GGUF")
     test.assert(ggufhdr.is_gguf(empty_v3_header()))
-    test.assert(ggufhdr.is_gguf(bytes.zeros(4)) == false)
+    test.assert(not ggufhdr.is_gguf(bytes.zeros(4)))
 
     test.case("the magic's range is four bytes at zero, the version's four at four")
     test.assert(ggufhdr.magic_range().at == 0)
@@ -120,9 +118,9 @@ fn test_the_alignment_defaults_to_thirty_two_and_must_be_a_power_of_two() [io]
     test.assert(ggufhdr.alignment_is_valid(1))
     test.assert(ggufhdr.alignment_is_valid(32))
     test.assert(ggufhdr.alignment_is_valid(4096))
-    test.assert(ggufhdr.alignment_is_valid(0) == false)
-    test.assert(ggufhdr.alignment_is_valid(-32) == false)
-    test.assert(ggufhdr.alignment_is_valid(48) == false)
+    test.assert(not ggufhdr.alignment_is_valid(0))
+    test.assert(not ggufhdr.alignment_is_valid(-32))
+    test.assert(not ggufhdr.alignment_is_valid(48))
 
     test.case("aligning up moves to the next multiple and leaves a multiple alone")
     match ggufhdr.align_up(33, 32)
@@ -170,13 +168,13 @@ fn test_a_metadata_value_keeps_the_width_the_file_declared_it_at() [io]
     test.assert(ggufval.scalar_width(GgufTypeBool) == 1)
     test.assert(ggufval.scalar_width(GgufTypeString) == 0)
     test.assert(ggufval.scalar_width(GgufTypeArray) == 0)
-    test.assert(ggufval.is_fixed_width(GgufTypeString) == false)
+    test.assert(not ggufval.is_fixed_width(GgufTypeString))
 
     test.case("eight of the thirteen are integers and four of those are unsigned")
     test.assert(ggufval.is_integer_type(GgufTypeUint32))
-    test.assert(ggufval.is_integer_type(GgufTypeBool) == false)
+    test.assert(not ggufval.is_integer_type(GgufTypeBool))
     test.assert(ggufval.is_unsigned_type(GgufTypeUint64))
-    test.assert(ggufval.is_unsigned_type(GgufTypeInt64) == false)
+    test.assert(not ggufval.is_unsigned_type(GgufTypeInt64))
 
     test.case("and a value carries the width back out for a writer to put back")
     test.assert(ggufval.value_type_code(ggufval.value_kind(GgufNum(GgufTypeUint32, 4096))) == 4)
@@ -284,7 +282,7 @@ fn test_a_lookup_says_absent_and_wrong_type_differently() [io]
     test.assert(ggufmeta.count(m) == 3)
     test.assert(list.len(ggufmeta.keys(m)) == 3)
     test.assert(ggufmeta.has(m, "llama.block_count"))
-    test.assert(ggufmeta.has(m, "llama.expert_count") == false)
+    test.assert(not ggufmeta.has(m, "llama.expert_count"))
 
     test.case("a typed getter answers the value")
     match ggufmeta.int_at(m, "llama.block_count")
@@ -451,7 +449,7 @@ fn test_the_table_is_checked_against_itself_because_the_format_does_not() [io]
 fn test_the_reader_asks_and_the_host_answers() [io]
     test.case("a fresh reader wants the header and nothing else")
     let r = ggufread.reader()
-    test.assert(ggufread.is_done(r) == false)
+    test.assert(not ggufread.is_done(r))
     test.assert(ggufread.need(r).at == 0)
     test.assert(ggufread.need(r).len == 24)
     test.assert(ggufread.stage_name(r) == "header")
@@ -503,7 +501,7 @@ fn test_the_index_answers_a_tensor_by_name_and_a_blob_by_length() [io]
             // which `range_fits` then refuses against any total — so a
             // caller streaming a download cannot mistake it for a bound.
             test.assert(ggufread.data_range(ix, -1).len == -1)
-            test.assert(ggufrange.range_fits(ggufread.data_range(ix, -1), 1024) == false)
+            test.assert(not ggufrange.range_fits(ggufread.data_range(ix, -1), 1024))
             test.assert(ggufread.data_range(ix, 1024).len == 1024 - ix.data_at)
             match ggufread.check_index(ix, 1024)
                 Ok(n)  => test.assert(n == 0)
@@ -520,7 +518,7 @@ fn test_a_range_is_two_integers_and_survives_the_file_not_being_there() [io]
 
     test.case("it fits a file that holds it and not one that does not")
     test.assert(ggufrange.range_fits(r, 6400))
-    test.assert(ggufrange.range_fits(r, 6399) == false)
+    test.assert(not ggufrange.range_fits(r, 6399))
 
     test.case("slicing a range out of a file that is too short says both numbers")
     match ggufrange.slice(bytes.zeros(16), r)
@@ -543,7 +541,7 @@ fn test_a_range_is_two_integers_and_survives_the_file_not_being_there() [io]
 
     test.case("and two ranges either share a byte or they do not")
     test.assert(ggufrange.overlaps(ggufrange.range(0, 32), ggufrange.range(16, 32)))
-    test.assert(ggufrange.overlaps(ggufrange.range(0, 32), ggufrange.range(32, 32)) == false)
+    test.assert(not ggufrange.overlaps(ggufrange.range(0, 32), ggufrange.range(32, 32)))
 
 @test
 fn test_the_writer_puts_back_what_the_reader_read() [io]
@@ -597,7 +595,7 @@ fn test_the_writer_puts_back_what_the_reader_read() [io]
     test.case("a buffer smaller than the index says so and is not corruption")
     match ggufwrite.write_into(w, bytes.zeros(16), 16)
         Ok(n)  => test.fail("${n} bytes into room for sixteen")
-        Err(f) => test.assert(gguferr.is_corrupt(f) == false)
+        Err(f) => test.assert(not gguferr.is_corrupt(f))
 
     test.case("and the writer plans every tensor's offset before a byte is copied")
     match ggufwrite.planned_offsets(w)

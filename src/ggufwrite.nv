@@ -1,8 +1,6 @@
 // ggufwrite.nv — the writer: a header and two tables assembled into
 // bytes the caller then puts somewhere.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE WRITER WRITES AN INDEX AND NOT A FILE.  It produces the bytes
 // from offset 0 up to the start of the data blob, padding included, and
 // stops.  The weights are the caller's: it appends them, streams them,
@@ -34,6 +32,127 @@
 // `index_bound` is the exact byte count, not an upper bound, because
 // every field's width is known from the entries — so a caller sizing a
 // buffer gets the number rather than a guess with slack in it.
+
+use ggufhdr
+use ggufinfo
+use ggufmeta
+use ggufquant
+use ggufread
+use ggufval
+use gguferr
+
+// The entries `finish` will actually emit: the writer's own, plus
+// `general.alignment` when the alignment is not the format's default
+// and the caller has not written one itself.
+//
+// The reason this is a function rather than a step in `finish` is that
+// `index_bound` must count the same bytes — a caller that sized a
+// buffer from one and emitted the other would be short by the length of
+// one entry, which is exactly the kind of bug a bound is for.
+fn emitted_kvs(w: GgufWriter) -> [GgufKv]
+    var out: [GgufKv] = list.map(w.entries, kv => kv)
+    if w.alignment == ggufhdr.default_alignment()
+        return out
+    for kv in out
+        if kv.key == ggufmeta.key_alignment()
+            return out
+    // A non-default alignment has to be in the file or the reader will
+    // assume thirty-two and misplace every tensor — and it is written
+    // as a UINT32 because that is what every implementation writes and
+    // what every reader expects to find.
+    out = list.push(out, GgufKv { key: ggufmeta.key_alignment(),
+                                  value: GgufNum(GgufTypeUint32, w.alignment) })
+    out
+
+// Refuse a value this version cannot write, before a byte of it is.
+//
+// The depth bound is the format's silence filled in, and the width
+// bound is version 1's four-byte length field: a string of five
+// billion bytes is a value this writer cannot express, and the caller
+// finds that out here rather than after pushing a hundred thousand
+// tokens.
+fn check_value(v: GgufValue, version: Int, depth: Int) -> Result<Int, GgufFault>
+    let width = ggufhdr.count_width(version)!
+    if depth > ggufval.max_array_depth()
+        return Err(GgufArrayTooDeep(depth))
+    match v
+        GgufText(s)        =>
+            if width == 4 and str.len(s) > 4294967295
+                // cov: skip — a caller would have to hold 4 GiB of string
+                return Err(GgufCountOverflow("string length", str.len(s)))
+            Ok(0)
+        GgufList(_, items) =>
+            if width == 4 and list.len(items) > 4294967295
+                // cov: skip — a caller would have to hold 4 Gi elements
+                return Err(GgufCountOverflow("array count", list.len(items)))
+            for item in items
+                check_value(item, version, depth + 1)!
+            Ok(0)
+        _                  => Ok(0)
+
+// A count field at the cursor: four bytes in version 1, eight in 2 and
+// 3, and the cursor's own byte order either way.
+fn put_count(var c: Cursor, v: Int, width: Int)
+    if width == 4
+        c.put_u32(v)
+    else
+        c.put_u64(v)
+
+// The 32-bit IEEE 754 pattern of a float, rounded to nearest-even.
+//
+// Rounded rather than bit-truncated: narrowing is a conversion and a
+// truncation would move every downstream weight by up to half a
+// quantum, which on a `rope_freq_base` is a different rotation for
+// every position in the sequence.
+fn f32_bits(x: Float) -> Int
+    let narrow: fp32 = x
+    let wide: Float = narrow
+    let d = float.to_bits(wide)
+    let sign = bits.shr(d, 63) << 31
+    let e = bits.shr(d, 52) & 0x7FF
+    let m = d & 0xFFFFFFFFFFFFF
+    if e == 0x7FF
+        return sign | 0x7F800000 | bits.shr(m, 29)
+    if e == 0
+        return sign
+    let e32 = e - 1023 + 127
+    if e32 >= 1
+        return sign | (e32 << 23) | bits.shr(m, 29)
+    sign | bits.shr(m | (1 << 52), 29 + 1 - e32)
+
+// A metadata value at the cursor, in the version's widths.
+fn put_value(var c: Cursor, v: GgufValue, version: Int)
+    let width = ggufhdr.count_width(version)!
+    match v
+        GgufNum(kind, n)         =>
+            match ggufval.value_type_code(kind)
+                // 0 uint8, 1 int8
+                0 => c.put_u8(n & 0xFF)
+                1 => c.put_u8(n & 0xFF)
+                // 2 uint16, 3 int16
+                2 => c.put_u16(n & 0xFFFF)
+                3 => c.put_u16(n & 0xFFFF)
+                // 4 uint32, 5 int32
+                4 => c.put_u32(n & 0xFFFFFFFF)
+                5 => c.put_u32(n & 0xFFFFFFFF)
+                // 10 uint64, 11 int64
+                _ => c.put_u64(n)
+        GgufReal(kind, f)        =>
+            match ggufval.value_type_code(kind)
+                6 => c.put_u32(f32_bits(f))
+                _ => c.put_u64(float.to_bits(f))
+        GgufFlag(b)              => c.put_u8((if b then 1 else 0))
+        GgufText(s)              =>
+            put_count(var c, str.len(s), width)
+            c.put_bytes(bytes.from_str(s))
+        GgufList(element, items) =>
+            // The element type once, then the count, then the items
+            // with no tag of their own — which is the whole difference
+            // between an array's items and a value.
+            c.put_u32(ggufval.value_type_code(element))
+            put_count(var c, list.len(items), width)
+            for item in items
+                put_value(var c, item, version)
 
 // A writer that has been told the version and the alignment and is
 // waiting for entries.
@@ -84,12 +203,29 @@ pub struct GgufWriter
 // ```
 pub fn writer(version: Int, order: GgufByteOrder, alignment: Int,
               pack_offsets: Bool) -> Result<GgufWriter, GgufFault>
-    todo("gguf-nv.ggufwrite.writer")
+    if not ggufhdr.version_is_supported(version)
+        return Err(GgufUnsupportedVersion(version))
+    // Big-endian is a version 3 addition.  A version 2 file that
+    // claimed it would be read by every implementation in the other
+    // order — the version field is a version there, not a byte-swapped
+    // one, so `ggufhdr.detect_order` would call it little-endian and
+    // everything after it would be wrong.
+    if ggufhdr.order_name(order) == "big-endian" and version < 3
+        return Err(GgufUnsupportedVersion(version))
+    if not ggufhdr.alignment_is_valid(alignment)
+        return Err(GgufBadAlignment(alignment))
+    Ok(GgufWriter { version: version, order: order, alignment: alignment,
+                    pack_offsets: pack_offsets, entries: [], tensors: [] })
 
 // The writer a tool that is not making choices wants: version 3,
 // little-endian, alignment 32, offsets assigned by the writer.
 pub fn default_writer() -> GgufWriter
-    todo("gguf-nv.ggufwrite.default_writer")
+    // Cannot fail: version 3 is supported, little-endian is allowed at
+    // every version, 32 is a power of two.  The `!` is how that is
+    // said — a writer a tool that is not making choices wanted is not
+    // a call that returns a `Result` a caller has to unwrap.
+    writer(ggufhdr.latest_version(), GgufLittleEndian,
+           ggufhdr.default_alignment(), true)!
 
 // A writer set up to rewrite this index: its version, its byte order,
 // its alignment, and its tensor offsets kept as they are.
@@ -101,7 +237,15 @@ pub fn default_writer() -> GgufWriter
 // aspiration, because a round trip that is not exact is a round trip
 // that silently rewrites files.
 pub fn rewriter(ix: GgufIndex) -> Result<GgufWriter, GgufFault>
-    todo("gguf-nv.ggufwrite.rewriter")
+    // Everything pushed and no offset packing: the entries are the
+    // ones that were read, and the offsets are the ones the file had,
+    // so a caller that changes nothing gets the same bytes back.
+    var w = writer(ix.header.version, ix.header.order, ix.alignment, false)!
+    for kv in ggufmeta.entries_of(ix.meta)
+        w = push_kv(w, kv)!
+    for info in ix.tensors
+        w = push_tensor(w, info)!
+    Ok(w)
 
 // Append one metadata entry.
 //
@@ -111,11 +255,17 @@ pub fn rewriter(ix: GgufIndex) -> Result<GgufWriter, GgufFault>
 // string of five billion bytes, and finding that out at `finish` would
 // be finding it out after the caller pushed a hundred thousand tokens.
 pub fn push_kv(w: GgufWriter, kv: GgufKv) -> Result<GgufWriter, GgufFault>
-    todo("gguf-nv.ggufwrite.push_kv")
+    check_value(kv.value, w.version, 0)!
+    Ok(GgufWriter { version: w.version, order: w.order, alignment: w.alignment,
+                    pack_offsets: w.pack_offsets,
+                    entries: list.push(w.entries[:], kv), tensors: w.tensors[:] })
 
 // Append several metadata entries, in order.
 pub fn push_kvs(w: GgufWriter, kvs: [GgufKv]) -> Result<GgufWriter, GgufFault>
-    todo("gguf-nv.ggufwrite.push_kvs")
+    var out = w
+    for kv in kvs
+        out = push_kv(out, kv)!
+    Ok(out)
 
 // Replace the value under a key, or append the entry when the key is
 // absent.
@@ -125,7 +275,23 @@ pub fn push_kvs(w: GgufWriter, kvs: [GgufKv]) -> Result<GgufWriter, GgufFault>
 // the key's POSITION in the table, so a file whose only change is one
 // value has its entries in the same order it had them.
 pub fn set_kv(w: GgufWriter, key: Str, value: GgufValue) -> Result<GgufWriter, GgufFault>
-    todo("gguf-nv.ggufwrite.set_kv")
+    check_value(value, w.version, 0)!
+    var out: [GgufKv] = []
+    var replaced = false
+    for kv in w.entries
+        // The FIRST entry with the key, which is the one every lookup
+        // answers — replacing a later duplicate would leave the file
+        // saying one thing to `ggufmeta` and another to a caller
+        // reading the table.
+        if kv.key == key and not replaced
+            out = list.push(out, GgufKv { key: key, value: value })
+            replaced = true
+        else
+            out = list.push(out, kv)
+    if not replaced
+        out = list.push(out, GgufKv { key: key, value: value })
+    Ok(GgufWriter { version: w.version, order: w.order, alignment: w.alignment,
+                    pack_offsets: w.pack_offsets, entries: out, tensors: w.tensors[:] })
 
 // Drop the entry under a key, if there is one.
 //
@@ -133,7 +299,16 @@ pub fn set_kv(w: GgufWriter, key: Str, value: GgufValue) -> Result<GgufWriter, G
 // a caller stripping four optional keys from a file should not have to
 // know which of them were there.
 pub fn drop_kv(w: GgufWriter, key: Str) -> GgufWriter
-    todo("gguf-nv.ggufwrite.drop_kv")
+    var out: [GgufKv] = []
+    for kv in w.entries
+        // Every entry with the key, not the first: this is the call
+        // for taking a key out of a file, and leaving a duplicate
+        // behind would leave the key answering as if nothing had
+        // happened.
+        if kv.key != key
+            out = list.push(out, kv)
+    GgufWriter { version: w.version, order: w.order, alignment: w.alignment,
+                 pack_offsets: w.pack_offsets, entries: out, tensors: w.tensors[:] }
 
 // Append one tensor-info entry.
 //
@@ -143,11 +318,26 @@ pub fn drop_kv(w: GgufWriter, key: Str) -> GgufWriter
 // own offset is ignored and the alignment check is skipped, because
 // the writer is about to assign an aligned one.
 pub fn push_tensor(w: GgufWriter, info: GgufTensorInfo) -> Result<GgufWriter, GgufFault>
-    todo("gguf-nv.ggufwrite.push_tensor")
+    if w.pack_offsets
+        // The offset on the entry is about to be replaced, so it is
+        // checked at zero: a caller building a file has no reason to
+        // know where anything lands, and a rank or a ragged row is
+        // still refused where it can see which tensor it pushed.
+        ggufinfo.validate(GgufTensorInfo { name: info.name, dims: info.dims[:],
+                                           kind: info.kind, offset: 0 },
+                                           w.alignment)!
+    else
+        ggufinfo.validate(info, w.alignment)!
+    Ok(GgufWriter { version: w.version, order: w.order, alignment: w.alignment,
+                    pack_offsets: w.pack_offsets, entries: w.entries[:],
+                    tensors: list.push(w.tensors[:], info) })
 
 // Append several tensor-info entries, in order.
 pub fn push_tensors(w: GgufWriter, infos: [GgufTensorInfo]) -> Result<GgufWriter, GgufFault>
-    todo("gguf-nv.ggufwrite.push_tensors")
+    var out = w
+    for info in infos
+        out = push_tensor(out, info)!
+    Ok(out)
 
 // Exactly how many bytes `finish` will produce.
 //
@@ -166,7 +356,15 @@ pub fn push_tensors(w: GgufWriter, infos: [GgufTensorInfo]) -> Result<GgufWriter
 //         Err(f) => println(f.message())
 // ```
 pub fn index_bound(w: GgufWriter) -> Result<Int, GgufFault>
-    todo("gguf-nv.ggufwrite.index_bound")
+    var total = ggufhdr.header_bytes(w.version)!
+    for kv in emitted_kvs(w)
+        total = total + ggufval.kv_bytes(kv, w.version)!
+    for info in w.tensors
+        total = total + ggufinfo.entry_bytes(info, w.version)!
+    // The padding is part of the index: the blob starts at the first
+    // multiple of the alignment after the last table byte, so `finish`
+    // emits the zeros and this counts them.
+    ggufhdr.align_up(total, w.alignment)
 
 // Where the data blob will start, which is `index_bound` — the padding
 // is part of what `finish` emits.
@@ -175,7 +373,7 @@ pub fn index_bound(w: GgufWriter) -> Result<Int, GgufFault>
 // that computed the blob's start from the table's end instead would be
 // short by up to `alignment - 1` bytes.
 pub fn data_at(w: GgufWriter) -> Result<Int, GgufFault>
-    todo("gguf-nv.ggufwrite.data_at")
+    index_bound(w)
 
 // The offsets `finish` will assign, in push order, when `pack_offsets`
 // is set — and the entries' own offsets when it is not.
@@ -184,7 +382,19 @@ pub fn data_at(w: GgufWriter) -> Result<Int, GgufFault>
 // where each tensor goes in the blob, and asking after `finish` would
 // mean holding the whole plan twice.
 pub fn planned_offsets(w: GgufWriter) -> Result<[Int], GgufFault>
-    todo("gguf-nv.ggufwrite.planned_offsets")
+    var out: [Int] = []
+    var at = 0
+    for info in w.tensors
+        if w.pack_offsets
+            // In push order, each aligned: the plan `finish` writes
+            // and a caller copying weights uploads to, computed the
+            // same way in both places because it is the same code.
+            let off = ggufhdr.align_up(at, w.alignment)!
+            out = list.push(out, off)
+            at = off + ggufinfo.tensor_bytes(info)!
+        else
+            out = list.push(out, info.offset)
+    Ok(out)
 
 // The index's bytes: header, metadata table, tensor-info table,
 // padding.
@@ -192,7 +402,40 @@ pub fn planned_offsets(w: GgufWriter) -> Result<[Int], GgufFault>
 // What the caller writes at offset 0.  The weights follow, each at its
 // planned offset counted from the end of these bytes.
 pub fn finish(w: GgufWriter) -> Result<Bytes, GgufFault>
-    todo("gguf-nv.ggufwrite.finish")
+    let bound = index_bound(w)!
+    let width = ggufhdr.count_width(w.version)!
+    let kvs = emitted_kvs(w)
+    let offsets = planned_offsets(w)!
+    var c = match w.order
+        GgufLittleEndian => bytes.cursor_le(bytes.zeros(bound))
+        GgufBigEndian    => bytes.cursor_be(bytes.zeros(bound))
+    // The magic is four characters and never a number to swap, so it
+    // goes in as bytes in the order the format spells it.
+    c.put_bytes(ggufhdr.magic_bytes())
+    c.put_u32(w.version)
+    put_count(var c, list.len(w.tensors), width)
+    put_count(var c, list.len(kvs), width)
+    for kv in kvs
+        put_count(var c, str.len(kv.key), width)
+        c.put_bytes(bytes.from_str(kv.key))
+        c.put_u32(ggufval.value_type_code(ggufval.value_kind(kv.value)))
+        put_value(var c, kv.value, w.version)
+    for i in 0..list.len(w.tensors)
+        let info = w.tensors[i]
+        put_count(var c, str.len(info.name), width)
+        c.put_bytes(bytes.from_str(info.name))
+        c.put_u32(list.len(info.dims))
+        for d in info.dims
+            put_count(var c, d, width)
+        c.put_u32(ggufquant.type_code(info.kind))
+        // Eight bytes in every version: the offset field was never
+        // narrowed, because version 1 was not meant to carry a
+        // four-gigabyte file.
+        c.put_u64(offsets[i])
+    // The padding is already zeros; `cursor.finish` hands back the
+    // whole buffer, and the cursor stopped exactly where the tables
+    // did.
+    Ok(c.finish())
 
 // The index's bytes written into a buffer the caller sized.
 //
@@ -205,5 +448,24 @@ pub fn finish(w: GgufWriter) -> Result<Bytes, GgufFault>
 // `into` is the caller's buffer and the result is the number of bytes
 // placed at its start; the buffer is not resized and nothing past that
 // count is touched.
-pub fn write_into(w: GgufWriter, into: Bytes, room: Int) -> Result<Int, GgufFault>
-    todo("gguf-nv.ggufwrite.write_into")
+//
+// `into` is a `var` parameter because the write lands in the caller's
+// own bytes: a plain parameter would take a copy and the caller would
+// find its buffer untouched.
+pub fn write_into(w: GgufWriter, var into: Bytes, room: Int) -> Result<Int, GgufFault>
+    let bound = index_bound(w)!
+    // The smaller of the two, because a room larger than the buffer is
+    // a caller mistake and writing to it would be a buffer overrun
+    // rather than a refusal.
+    let have = if bytes.len(into) < room
+        bytes.len(into)
+    else
+        room
+    if have < bound
+        // Both numbers, because the caller's next move is
+        // `index_bound` — and the answer is not corruption: a buffer
+        // that is too small is a sizing decision, not a damaged file.
+        return Err(GgufOutputFull(bound, have))
+    let built = finish(w)!
+    bytes.copy_into(into, 0, built, 0, bound)
+    Ok(bound)

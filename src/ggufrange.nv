@@ -1,8 +1,6 @@
 // ggufrange.nv — the type that makes this package sans-IO: a place in a
 // model file, said out loud.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE SHAPE, AND WHY IT IS THIS ONE
 //
 // `gguf-nv` is a `core` package, so its budget is no effects at all: it
@@ -44,6 +42,8 @@
 // integers; it survives being written to a manifest, sent to a GPU
 // upload queue, or held while the bytes it describes are on a disk.
 
+use gguferr
+
 // GgufRange is `len` bytes starting at `at`, counted from the first
 // byte of the FILE.
 //
@@ -71,7 +71,7 @@ pub struct GgufRange
 //     println("${r.len} bytes at ${r.at}")
 // ```
 pub fn range(at: Int, len: Int) -> GgufRange
-    todo("gguf-nv.ggufrange.range")
+    GgufRange { at: at, len: len }
 
 // empty is the zero-length range at `at`.
 //
@@ -80,11 +80,11 @@ pub fn range(at: Int, len: Int) -> GgufRange
 // SentencePiece model is the usual one — and a reader that meets one
 // should see what it is.
 pub fn empty(at: Int) -> GgufRange
-    todo("gguf-nv.ggufrange.empty")
+    GgufRange { at: at, len: 0 }
 
 // range_end is the offset one past the last byte, which is `at + len`.
 pub fn range_end(r: GgufRange) -> Int
-    todo("gguf-nv.ggufrange.range_end")
+    r.at + r.len
 
 // range_fits says whether the whole range is inside a file of `total`
 // bytes.
@@ -95,7 +95,10 @@ pub fn range_end(r: GgufRange) -> Int
 // file — a truncated download is exactly that, and it is the single
 // most common damaged GGUF.
 pub fn range_fits(r: GgufRange, total: Int) -> Bool
-    todo("gguf-nv.ggufrange.range_fits")
+    // Three tests and not one: a negative `len` — `data_range`'s answer
+    // for a file whose length is not known — must not slip through as
+    // "zero bytes, and zero bytes fit anywhere".
+    r.at >= 0 and r.len >= 0 and r.at + r.len <= total
 
 // slice cuts the range out of an image the caller holds.
 //
@@ -109,7 +112,16 @@ pub fn range_fits(r: GgufRange, total: Int) -> Bool
 // asked for and was not told is a caller that parses garbage and blames
 // the model.
 pub fn slice(image: Bytes, r: GgufRange) -> Result<Bytes, GgufFault>
-    todo("gguf-nv.ggufrange.slice")
+    let n = bytes.len(image)
+    if not range_fits(r, n)
+        // How many of the range's bytes the image still holds.  A range
+        // that starts past the end holds none of them, so the count
+        // stops at zero rather than going negative.
+        var have = n - r.at
+        if have < 0
+            have = 0
+        return Err(GgufTruncated(r.at, r.len, have))
+    Ok(bytes.slice(image, r.at, r.at + r.len))
 
 // sub is the range of `len` bytes at `offset` INSIDE `r`, expressed
 // back in the file's own coordinates.
@@ -119,7 +131,16 @@ pub fn slice(image: Bytes, r: GgufRange) -> Result<Bytes, GgufFault>
 // key's value, and the offset it must report in an error is the file's,
 // not the buffer's.  Doing it here means doing it once.
 pub fn sub(r: GgufRange, offset: Int, len: Int) -> Result<GgufRange, GgufFault>
-    todo("gguf-nv.ggufrange.sub")
+    if offset < 0 or len < 0 or offset + len > r.len
+        // The piece asked for is not inside this range, so the numbers
+        // reported are the file's: the range's own start plus what the
+        // caller was reading for, and none of the range left over when
+        // the piece starts past its end.
+        var have = r.len - offset
+        if have < 0
+            have = 0
+        return Err(GgufTruncated(r.at + offset, len, have))
+    Ok(GgufRange { at: r.at + offset, len: len })
 
 // join is the smallest range covering both.
 //
@@ -128,7 +149,13 @@ pub fn sub(r: GgufRange, offset: Int, len: Int) -> Result<GgufRange, GgufFault>
 // whether merging them costs anything — `join(a, b).len` against
 // `a.len + b.len` is the padding that would come along.
 pub fn join(left: GgufRange, right: GgufRange) -> GgufRange
-    todo("gguf-nv.ggufrange.join")
+    var at = left.at
+    if right.at < at
+        at = right.at
+    var end = range_end(left)
+    if range_end(right) > end
+        end = range_end(right)
+    GgufRange { at: at, len: end - at }
 
 // overlaps says whether the two ranges share a byte.
 //
@@ -138,4 +165,8 @@ pub fn join(left: GgufRange, right: GgufRange) -> GgufRange
 // uses this, and it is public because a tool writing a GGUF wants the
 // same check before it does.
 pub fn overlaps(left: GgufRange, right: GgufRange) -> Bool
-    todo("gguf-nv.ggufrange.overlaps")
+    // `len > 0` on both sides, because two empty ranges at one offset —
+    // two tensors that were never written, or one metadata array with
+    // no elements beside another — share no byte and must not be
+    // reported as a layout fault.
+    left.len > 0 and right.len > 0 and left.at < range_end(right) and right.at < range_end(left)

@@ -1,8 +1,6 @@
 // ggufquant.nv — the GGML tensor types, as two numbers each: how many
 // weights are in a block, and how many bytes that block occupies.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THIS IS THE MODULE THE PACKAGE EXISTS FOR.  Everything else here
 // reads a table; this is the part a caller cannot derive, cannot guess,
 // and gets wrong in a way that produces a model which loads and speaks
@@ -38,6 +36,9 @@
 // hierarchy of scales — a per-superblock scale and sixteen or eight
 // per-sub-block ones packed into six bits each.  `block_elements` is
 // which, and it is why a row length must be a multiple of it.
+
+use gguferr
+use ggufrange
 
 // A GGML tensor type.
 //
@@ -150,9 +151,115 @@ pub enum GgufType
     // which is larger than TQ1_0 and much faster to unpack.
     GgufTQ2_0
 
+// The block size of a type, as one of the two numbers the whole module
+// turns on: 1, 32 or 256.
+fn elements_of_code(code: Int) -> Int
+    // The Q4_0 family and IQ4_NL are the only thirty-two-weight types.
+    if code == 2 or code == 3 or code == 6 or code == 7 or code == 8 or code == 9 or code == 20
+        return 32
+    // Everything else that is not one weight per block is a superblock.
+    if code == 0 or code == 1 or code == 24 or code == 25 or code == 26 or code == 27
+        return 1
+    if code == 28 or code == 30
+        return 1
+    256
+
+// The bytes one block occupies, as the `sizeof` of the type's struct.
+fn bytes_of_code(code: Int) -> Int
+    if code == 0
+        return 4
+    if code == 1 or code == 30
+        return 2
+    if code == 2 or code == 20
+        return 18
+    if code == 3
+        return 20
+    if code == 6
+        return 22
+    if code == 7
+        return 24
+    if code == 8
+        return 34
+    if code == 9
+        return 36
+    if code == 10
+        return 84
+    if code == 11 or code == 21
+        return 110
+    if code == 12
+        return 144
+    if code == 13
+        return 176
+    if code == 14
+        return 210
+    if code == 15
+        return 292
+    if code == 16
+        return 66
+    if code == 17
+        return 74
+    if code == 18
+        return 98
+    if code == 19
+        return 50
+    if code == 22
+        return 82
+    if code == 23
+        return 136
+    if code == 24
+        return 1
+    if code == 25
+        return 2
+    if code == 26
+        return 4
+    if code == 27 or code == 28
+        return 8
+    if code == 29
+        return 56
+    if code == 34
+        return 54
+    if code == 35
+        return 66
+    // No code that reaches `type_of_code` lands here — a 66-byte block
+    // is IQ2_XXS and IQ2_S and a 110-byte one is Q3_K and IQ3_S, which
+    // is the whole reason the answer is keyed by code.
+    // cov: skip — every arm above covers the codes the enum can carry
+    0
+
 // The format's code for a type.
 pub fn type_code(t: GgufType) -> Int
-    todo("gguf-nv.ggufquant.type_code")
+    match t
+        GgufF32     => 0
+        GgufF16     => 1
+        GgufQ4_0    => 2
+        GgufQ4_1    => 3
+        GgufQ5_0    => 6
+        GgufQ5_1    => 7
+        GgufQ8_0    => 8
+        GgufQ8_1    => 9
+        GgufQ2_K    => 10
+        GgufQ3_K    => 11
+        GgufQ4_K    => 12
+        GgufQ5_K    => 13
+        GgufQ6_K    => 14
+        GgufQ8_K    => 15
+        GgufIQ2_XXS => 16
+        GgufIQ2_XS  => 17
+        GgufIQ2_S   => 22
+        GgufIQ3_XXS => 18
+        GgufIQ3_S   => 21
+        GgufIQ1_S   => 19
+        GgufIQ1_M   => 29
+        GgufIQ4_NL  => 20
+        GgufIQ4_XS  => 23
+        GgufI8      => 24
+        GgufI16     => 25
+        GgufI32     => 26
+        GgufI64     => 27
+        GgufF64     => 28
+        GgufBF16    => 30
+        GgufTQ1_0   => 34
+        GgufTQ2_0   => 35
 
 // The type a code names.
 //
@@ -162,7 +269,74 @@ pub fn type_code(t: GgufType) -> Int
 // worse than refusing.  `withdrawn_name` is what a tool prints
 // alongside the refusal.
 pub fn type_of_code(code: Int) -> Result<GgufType, GgufFault>
-    todo("gguf-nv.ggufquant.type_of_code")
+    if code == 0
+        return Ok(GgufF32)
+    if code == 1
+        return Ok(GgufF16)
+    if code == 2
+        return Ok(GgufQ4_0)
+    if code == 3
+        return Ok(GgufQ4_1)
+    if code == 6
+        return Ok(GgufQ5_0)
+    if code == 7
+        return Ok(GgufQ5_1)
+    if code == 8
+        return Ok(GgufQ8_0)
+    if code == 9
+        return Ok(GgufQ8_1)
+    if code == 10
+        return Ok(GgufQ2_K)
+    if code == 11
+        return Ok(GgufQ3_K)
+    if code == 12
+        return Ok(GgufQ4_K)
+    if code == 13
+        return Ok(GgufQ5_K)
+    if code == 14
+        return Ok(GgufQ6_K)
+    if code == 15
+        return Ok(GgufQ8_K)
+    if code == 16
+        return Ok(GgufIQ2_XXS)
+    if code == 17
+        return Ok(GgufIQ2_XS)
+    if code == 18
+        return Ok(GgufIQ3_XXS)
+    if code == 19
+        return Ok(GgufIQ1_S)
+    if code == 20
+        return Ok(GgufIQ4_NL)
+    if code == 21
+        return Ok(GgufIQ3_S)
+    if code == 22
+        return Ok(GgufIQ2_S)
+    if code == 23
+        return Ok(GgufIQ4_XS)
+    if code == 24
+        return Ok(GgufI8)
+    if code == 25
+        return Ok(GgufI16)
+    if code == 26
+        return Ok(GgufI32)
+    if code == 27
+        return Ok(GgufI64)
+    if code == 28
+        return Ok(GgufF64)
+    if code == 29
+        return Ok(GgufIQ1_M)
+    if code == 30
+        return Ok(GgufBF16)
+    if code == 34
+        return Ok(GgufTQ1_0)
+    if code == 35
+        return Ok(GgufTQ2_0)
+    // 4, 5, 31, 32 and 33 land here beside 99 and minus one, and they
+    // land here whatever their history: a file that uses one is a file
+    // nothing current can read, so naming a type for it would be a
+    // worse answer than refusing.  `withdrawn_name` is the extra
+    // sentence a tool prints after this one.
+    Err(GgufBadTensorType(code))
 
 // The type's name as the format spells it: "F32", "Q4_K", "IQ2_XXS".
 //
@@ -171,20 +345,92 @@ pub fn type_of_code(code: Int) -> Result<GgufType, GgufFault>
 // that spelled it differently would be a tool whose output cannot be
 // grepped against the thing it describes.
 pub fn type_name(t: GgufType) -> Str
-    todo("gguf-nv.ggufquant.type_name")
+    match t
+        GgufF32     => "F32"
+        GgufF16     => "F16"
+        GgufQ4_0    => "Q4_0"
+        GgufQ4_1    => "Q4_1"
+        GgufQ5_0    => "Q5_0"
+        GgufQ5_1    => "Q5_1"
+        GgufQ8_0    => "Q8_0"
+        GgufQ8_1    => "Q8_1"
+        GgufQ2_K    => "Q2_K"
+        GgufQ3_K    => "Q3_K"
+        GgufQ4_K    => "Q4_K"
+        GgufQ5_K    => "Q5_K"
+        GgufQ6_K    => "Q6_K"
+        GgufQ8_K    => "Q8_K"
+        GgufIQ2_XXS => "IQ2_XXS"
+        GgufIQ2_XS  => "IQ2_XS"
+        GgufIQ2_S   => "IQ2_S"
+        GgufIQ3_XXS => "IQ3_XXS"
+        GgufIQ3_S   => "IQ3_S"
+        GgufIQ1_S   => "IQ1_S"
+        GgufIQ1_M   => "IQ1_M"
+        GgufIQ4_NL  => "IQ4_NL"
+        GgufIQ4_XS  => "IQ4_XS"
+        GgufI8      => "I8"
+        GgufI16     => "I16"
+        GgufI32     => "I32"
+        GgufI64     => "I64"
+        GgufF64     => "F64"
+        GgufBF16    => "BF16"
+        GgufTQ1_0   => "TQ1_0"
+        GgufTQ2_0   => "TQ2_0"
 
 // The type a name spells, for a command line that took `--type Q4_K`.
 //
 // Case-insensitive on the letters and exact on the underscores.
 pub fn type_of_name(name: Str) -> ?GgufType
-    todo("gguf-nv.ggufquant.type_of_name")
+    // Upper case on the letters and exact on the underscore: `q4_k`
+    // and `Q4_K` are the same type, and `Q4K` is not a type at all.
+    let want = str.upper(name)
+    for t in known_types()
+        if type_name(t) == want
+            return Some(t)
+    None
 
 // Every type this package knows, in code order.
 //
 // What a `gguf types` listing iterates, and what the suite iterates to
 // check that every type answers every question in this module.
 pub fn known_types() -> [GgufType]
-    todo("gguf-nv.ggufquant.known_types")
+    // Code order, not declaration order: the two differ — IQ2_S is
+    // code 22 and is declared before IQ3_XXS at 18 — and a listing a
+    // tool prints is read against llama.cpp's, which is ordered by
+    // code.
+    [
+        GgufF32,
+        GgufF16,
+        GgufQ4_0,
+        GgufQ4_1,
+        GgufQ5_0,
+        GgufQ5_1,
+        GgufQ8_0,
+        GgufQ8_1,
+        GgufQ2_K,
+        GgufQ3_K,
+        GgufQ4_K,
+        GgufQ5_K,
+        GgufQ6_K,
+        GgufQ8_K,
+        GgufIQ2_XXS,
+        GgufIQ2_XS,
+        GgufIQ3_XXS,
+        GgufIQ1_S,
+        GgufIQ4_NL,
+        GgufIQ3_S,
+        GgufIQ2_S,
+        GgufIQ4_XS,
+        GgufI8,
+        GgufI16,
+        GgufI32,
+        GgufI64,
+        GgufF64,
+        GgufIQ1_M,
+        GgufBF16,
+        GgufTQ1_0,
+        GgufTQ2_0]
 
 // How many weights one block holds: 1 for the unquantised types, 32
 // for the Q4_0 family and IQ4_NL, 256 for the K-quants, the IQ family
@@ -202,7 +448,38 @@ pub fn known_types() -> [GgufType]
 //     // : 256
 // ```
 pub fn block_elements(t: GgufType) -> Int
-    todo("gguf-nv.ggufquant.block_elements")
+    match t
+        GgufF32     => elements_of_code(0)
+        GgufF16     => elements_of_code(1)
+        GgufQ4_0    => elements_of_code(2)
+        GgufQ4_1    => elements_of_code(3)
+        GgufQ5_0    => elements_of_code(6)
+        GgufQ5_1    => elements_of_code(7)
+        GgufQ8_0    => elements_of_code(8)
+        GgufQ8_1    => elements_of_code(9)
+        GgufQ2_K    => elements_of_code(10)
+        GgufQ3_K    => elements_of_code(11)
+        GgufQ4_K    => elements_of_code(12)
+        GgufQ5_K    => elements_of_code(13)
+        GgufQ6_K    => elements_of_code(14)
+        GgufQ8_K    => elements_of_code(15)
+        GgufIQ2_XXS => elements_of_code(16)
+        GgufIQ2_XS  => elements_of_code(17)
+        GgufIQ2_S   => elements_of_code(22)
+        GgufIQ3_XXS => elements_of_code(18)
+        GgufIQ3_S   => elements_of_code(21)
+        GgufIQ1_S   => elements_of_code(19)
+        GgufIQ1_M   => elements_of_code(29)
+        GgufIQ4_NL  => elements_of_code(20)
+        GgufIQ4_XS  => elements_of_code(23)
+        GgufI8      => elements_of_code(24)
+        GgufI16     => elements_of_code(25)
+        GgufI32     => elements_of_code(26)
+        GgufI64     => elements_of_code(27)
+        GgufF64     => elements_of_code(28)
+        GgufBF16    => elements_of_code(30)
+        GgufTQ1_0   => elements_of_code(34)
+        GgufTQ2_0   => elements_of_code(35)
 
 // How many bytes one block occupies.
 //
@@ -211,7 +488,38 @@ pub fn block_elements(t: GgufType) -> Int
 // this is the scalar width: 4 for F32, 2 for F16 and BF16, 8 for F64
 // and I64.
 pub fn block_bytes(t: GgufType) -> Int
-    todo("gguf-nv.ggufquant.block_bytes")
+    match t
+        GgufF32     => bytes_of_code(0)
+        GgufF16     => bytes_of_code(1)
+        GgufQ4_0    => bytes_of_code(2)
+        GgufQ4_1    => bytes_of_code(3)
+        GgufQ5_0    => bytes_of_code(6)
+        GgufQ5_1    => bytes_of_code(7)
+        GgufQ8_0    => bytes_of_code(8)
+        GgufQ8_1    => bytes_of_code(9)
+        GgufQ2_K    => bytes_of_code(10)
+        GgufQ3_K    => bytes_of_code(11)
+        GgufQ4_K    => bytes_of_code(12)
+        GgufQ5_K    => bytes_of_code(13)
+        GgufQ6_K    => bytes_of_code(14)
+        GgufQ8_K    => bytes_of_code(15)
+        GgufIQ2_XXS => bytes_of_code(16)
+        GgufIQ2_XS  => bytes_of_code(17)
+        GgufIQ2_S   => bytes_of_code(22)
+        GgufIQ3_XXS => bytes_of_code(18)
+        GgufIQ3_S   => bytes_of_code(21)
+        GgufIQ1_S   => bytes_of_code(19)
+        GgufIQ1_M   => bytes_of_code(29)
+        GgufIQ4_NL  => bytes_of_code(20)
+        GgufIQ4_XS  => bytes_of_code(23)
+        GgufI8      => bytes_of_code(24)
+        GgufI16     => bytes_of_code(25)
+        GgufI32     => bytes_of_code(26)
+        GgufI64     => bytes_of_code(27)
+        GgufF64     => bytes_of_code(28)
+        GgufBF16    => bytes_of_code(30)
+        GgufTQ1_0   => bytes_of_code(34)
+        GgufTQ2_0   => bytes_of_code(35)
 
 // How many bytes one weight costs on average, which is
 // `block_bytes * 8 / block_elements`.
@@ -222,7 +530,10 @@ pub fn block_bytes(t: GgufType) -> Int
 // every size computation goes through `block_bytes` so that no rounding
 // can enter it.
 pub fn bits_per_weight(t: GgufType) -> Float
-    todo("gguf-nv.ggufquant.bits_per_weight")
+    // A report value and nothing else: every size this package
+    // computes goes through `block_bytes`, so no rounding here can
+    // reach a range.  That is why it may be a Float at all.
+    int.to_float(block_bytes(t) * 8) / int.to_float(block_elements(t))
 
 // Whether the type packs more than one weight into a block.
 //
@@ -231,7 +542,7 @@ pub fn bits_per_weight(t: GgufType) -> Float
 // named because that is not what a reader of the call site is thinking
 // about.
 pub fn is_quantized(t: GgufType) -> Bool
-    todo("gguf-nv.ggufquant.is_quantized")
+    block_elements(t) > 1
 
 // Whether the type is one of the K-quants: Q2_K through Q8_K.
 //
@@ -239,7 +550,14 @@ pub fn is_quantized(t: GgufType) -> Bool
 // superblock.  A caller choosing a dequantisation kernel dispatches on
 // this before it dispatches on the type.
 pub fn is_k_quant(t: GgufType) -> Bool
-    todo("gguf-nv.ggufquant.is_k_quant")
+    match t
+        GgufQ2_K => true
+        GgufQ3_K => true
+        GgufQ4_K => true
+        GgufQ5_K => true
+        GgufQ6_K => true
+        GgufQ8_K => true
+        _        => false
 
 // Whether the type is one of the importance-matrix family: the nine
 // whose names start `IQ`.
@@ -250,11 +568,24 @@ pub fn is_k_quant(t: GgufType) -> Bool
 // tool that reports what it can do with a file should say so, and this
 // is the test.
 pub fn is_iq_type(t: GgufType) -> Bool
-    todo("gguf-nv.ggufquant.is_iq_type")
+    match t
+        GgufIQ2_XXS => true
+        GgufIQ2_XS  => true
+        GgufIQ2_S   => true
+        GgufIQ3_XXS => true
+        GgufIQ3_S   => true
+        GgufIQ1_S   => true
+        GgufIQ1_M   => true
+        GgufIQ4_NL  => true
+        GgufIQ4_XS  => true
+        _           => false
 
 // Whether the type is ternary: TQ1_0 or TQ2_0.
 pub fn is_ternary(t: GgufType) -> Bool
-    todo("gguf-nv.ggufquant.is_ternary")
+    match t
+        GgufTQ1_0 => true
+        GgufTQ2_0 => true
+        _         => false
 
 // Whether a tensor in a FILE may have this type.
 //
@@ -265,7 +596,13 @@ pub fn is_ternary(t: GgufType) -> Bool
 // that declares one is either from a tool nobody else can read or, far
 // more often, a tensor-info table a reader lost its place in.
 pub fn is_file_type(t: GgufType) -> Bool
-    todo("gguf-nv.ggufquant.is_file_type")
+    match t
+        // Neither is ever written to disk: both hold a quantised
+        // activation, which exists for the length of one matrix-vector
+        // product.
+        GgufQ8_K => false
+        GgufQ8_1 => false
+        _        => true
 
 // The five codes that were types and are not: 4 and 5 (Q4_2 and Q4_3,
 // removed in 2023) and 31, 32 and 33 (the Q4_0_4_4, Q4_0_4_8 and
@@ -277,12 +614,22 @@ pub fn is_file_type(t: GgufType) -> Bool
 // knows" sends them to a search engine while "Q4_0_4_8, withdrawn —
 // requantise with a current llama.cpp" sends them to the fix.
 pub fn withdrawn_codes() -> [Int]
-    todo("gguf-nv.ggufquant.withdrawn_codes")
+    [4, 5, 31, 32, 33]
 
 // The name a withdrawn code used to have, and `None` for a code that
 // was never a type at all.
 pub fn withdrawn_name(code: Int) -> ?Str
-    todo("gguf-nv.ggufquant.withdrawn_name")
+    if code == 4
+        return Some("Q4_2")
+    if code == 5
+        return Some("Q4_3")
+    if code == 31
+        return Some("Q4_0_4_4")
+    if code == 32
+        return Some("Q4_0_4_8")
+    if code == 33
+        return Some("Q4_0_8_8")
+    None
 
 // How many bytes a row of `elements` weights of this type occupies.
 //
@@ -300,7 +647,10 @@ pub fn withdrawn_name(code: Int) -> ?Str
 //         Err(f) => println(f.message())
 // ```
 pub fn row_bytes(t: GgufType, name: Str, elements: Int) -> Result<Int, GgufFault>
-    todo("gguf-nv.ggufquant.row_bytes")
+    let blocks = blocks_in_row(t, name, elements)!
+    match math.checked_mul(blocks, block_bytes(t))
+        Some(n) => Ok(n)
+        None    => Err(GgufUnsignedOverflow("row size", 64))
 
 // How many bytes a whole tensor of this shape occupies.
 //
@@ -313,7 +663,22 @@ pub fn row_bytes(t: GgufType, name: Str, elements: Int) -> Result<Int, GgufFault
 // other way round, and the two round differently under a 256-weight
 // block.
 pub fn tensor_bytes(t: GgufType, name: Str, dims: [Int]) -> Result<Int, GgufFault>
-    todo("gguf-nv.ggufquant.tensor_bytes")
+    if list.len(dims) == 0
+        return Err(GgufBadRank(name, 0))
+    // `dims[0]` is the row and everything after it is the row count,
+    // which is the reverse of how a state dict prints a shape.
+    let row = row_bytes(t, name, dims[0])!
+    // Each factor is checked as it is multiplied in: dimensions are
+    // 64-bit counts from the file, and their product is the size a
+    // reader would allocate.
+    var total = row
+    for i in 1..list.len(dims)
+        match math.checked_mul(total, dims[i])
+            Some(n) =>
+                total = n
+            None    =>
+                return Err(GgufUnsignedOverflow("tensor size", 64))
+    Ok(total)
 
 // How many blocks a row of `elements` weights is made of.
 //
@@ -322,7 +687,14 @@ pub fn tensor_bytes(t: GgufType, name: Str, dims: [Int]) -> Result<Int, GgufFaul
 // `block_index * block_bytes(t)` is where block `block_index` starts,
 // and that is the whole of the addressing this package promises.
 pub fn blocks_in_row(t: GgufType, name: Str, elements: Int) -> Result<Int, GgufFault>
-    todo("gguf-nv.ggufquant.blocks_in_row")
+    let block = block_elements(t)
+    if elements < 0 or elements % block != 0
+        // The row is not a whole number of blocks, so there is no
+        // encoding of it in this type — a Q4_K row of a hundred
+        // weights does not exist, and a file that claims one is
+        // damaged rather than unusual.
+        return Err(GgufRaggedRow(name, elements, block))
+    Ok(elements / block)
 
 // The byte range of one block inside a tensor whose data starts at
 // `data_at`.
@@ -332,4 +704,14 @@ pub fn blocks_in_row(t: GgufType, name: Str, elements: Int) -> Result<Int, GgufF
 // through a device with 64 KB of scratch asks for block 0 through
 // block 311, uploads them, and asks for the next 312.
 pub fn block_range(t: GgufType, data_at: Int, block_index: Int) -> Result<GgufRange, GgufFault>
-    todo("gguf-nv.ggufquant.block_range")
+    if block_index < 0
+        return Err(GgufCountOverflow("block index", block_index))
+    // No bound is checked here against the tensor's own size, because
+    // this function is not given one: the caller holding the tensor's
+    // range has `ggufrange.sub` for that, and a loader walking blocks
+    // knows how many there are from `blocks_in_row`.
+    let start = math.checked_mul(block_index, block_bytes(t)) ?? -1
+    let at = math.checked_add(data_at, start) ?? -1
+    if start < 0 or at < 0
+        return Err(GgufUnsignedOverflow("block offset", 64))
+    Ok(ggufrange.range(at, block_bytes(t)))

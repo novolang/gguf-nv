@@ -1,0 +1,841 @@
+// ggufgrid_tests.nv — the far side of every closed set, and the
+// refusal arm of every guard.
+//
+// WHY THIS FILE IS SEPARATE.  The three API suites are the release's own
+// oracle and the edge suite is about damaged files.  Between them they
+// still leave the far side of the closed sets unreached: a GGML type no
+// fixture uses, a value kind no key carries, the miss arm of a getter,
+// the stage a fault names, a writer that was never asked to write.  A
+// branch nothing reaches is a branch nobody has read, and the sets here
+// are closed — thirteen value types, fifteen faults, thirty-one tensor
+// types — so reaching all of them is a finite job rather than a sample.
+//
+// THE COUNTS ARE THE FORMAT'S.  Thirty-one known GGML types and five
+// withdrawn codes; six K-quants, nine IQ types and two ternary ones;
+// thirteen value types of which eight are integers and five are not,
+// and two of the thirteen are never written to a file.  Every count
+// below is one of those numbers, so a table that lost a row is a failed
+// assertion rather than a smaller grid.
+
+use std.test
+use std.bytes
+use std.str
+use ggufhdr
+use ggufval
+use ggufquant
+use ggufmeta
+use ggufinfo
+use ggufrange
+use ggufread
+use ggufwrite
+use gguferr
+
+// ── the GGML grid ───────────────────────────────────────────────────
+
+@test
+fn test_the_ggml_grid_answers_every_code_and_every_name() [io]
+    var k_quants = 0
+    var iq_types = 0
+    var ternary = 0
+    var quantized = 0
+    var writable = 0
+
+    test.case("every known type round trips through its code and its name")
+    for t in ggufquant.known_types()
+        match ggufquant.type_of_code(ggufquant.type_code(t))
+            Ok(back) => test.assert_eq(ggufquant.type_code(back), ggufquant.type_code(t))
+            Err(f)   => test.fail(f.message())
+        match ggufquant.type_of_name(ggufquant.type_name(t))
+            Some(back) => test.assert_eq(ggufquant.type_code(back), ggufquant.type_code(t))
+            None       => test.fail("no type named '${ggufquant.type_name(t)}'")
+        test.assert(ggufquant.block_elements(t) > 0)
+        test.assert(ggufquant.block_bytes(t) > 0)
+        test.assert(ggufquant.bits_per_weight(t) > 0.0)
+        if ggufquant.is_k_quant(t)
+            k_quants = k_quants + 1
+        if ggufquant.is_iq_type(t)
+            iq_types = iq_types + 1
+        if ggufquant.is_ternary(t)
+            ternary = ternary + 1
+        if ggufquant.is_quantized(t)
+            quantized = quantized + 1
+        if ggufquant.is_file_type(t)
+            writable = writable + 1
+
+    test.case("and the families count what the format says they count")
+    test.assert_eq(list.len(ggufquant.known_types()), 31)
+    test.assert_eq(k_quants, 6)
+    test.assert_eq(iq_types, 9)
+    test.assert_eq(ternary, 2)
+    // Thirty-one minus the eight one-element types: F32, F16, I8, I16,
+    // I32, I64, F64 and BF16 are a weight at a time.
+    test.assert_eq(quantized, 23)
+    // Q8_K and Q8_1 are activations, never weights on disk.
+    test.assert_eq(writable, 29)
+
+    test.case("every code from nought to thirty-five is a type or one that is gone")
+    var known = 0
+    var gone = 0
+    var i = 0
+    while i <= 35
+        match ggufquant.type_of_code(i)
+            Ok(t)  =>
+                known = known + 1
+                test.assert_eq(ggufquant.type_code(t), i)
+            Err(f) =>
+                // The five withdrawn codes are named rather than
+                // reported as unknown, and the refusal says the code.
+                match ggufquant.withdrawn_name(i)
+                    Some(name) =>
+                        gone = gone + 1
+                        test.assert(str.len(name) > 0)
+                    None       => test.assert(str.contains(f.message(), "${i}"))
+        i = i + 1
+    test.assert_eq(known, 31)
+    test.assert_eq(gone, 5)
+
+    test.case("each withdrawn code answers the name llama.cpp removed")
+    test.assert_eq(list.len(ggufquant.withdrawn_codes()), 5)
+    for code in ggufquant.withdrawn_codes()
+        test.assert_some(ggufquant.withdrawn_name(code))
+    test.assert_none(ggufquant.withdrawn_name(99))
+
+    test.case("a name nothing carries, and a code nothing carries")
+    test.assert_none(ggufquant.type_of_name("Q9_9"))
+    test.assert_some(ggufquant.type_of_name("Q4_K"))
+    match ggufquant.type_of_code(-1)
+        Ok(t)  => test.fail("code -1 answered ${ggufquant.type_name(t)}")
+        Err(f) => test.assert(f.message() != "")
+
+    test.case("a rank-0 tensor is not a tensor and a block index is not negative")
+    match ggufquant.tensor_bytes(GgufF32, "w", [])
+        Ok(n)  => test.fail("a rank-0 tensor sized at ${n} byte(s)")
+        Err(f) => test.assert(gguferr.is_corrupt(f))
+    match ggufquant.block_range(GgufQ4_K, 4096, 3)
+        Ok(r)  => test.assert(r.at == 4096 + 3 * 144 and r.len == 144)
+        Err(f) => test.fail(f.message())
+    match ggufquant.block_range(GgufQ4_K, 4096, -1)
+        Ok(r)  => test.fail("a block at ${r.at}")
+        Err(f) => test.assert(f.message() != "")
+
+// ── the value grid ──────────────────────────────────────────────────
+
+@test
+fn test_the_value_grid_answers_every_code_and_every_kind() [io]
+    var integers = 0
+    var unsigned = 0
+    var fixed = 0
+
+    test.case("thirteen codes, and each one names itself and its width")
+    var code = 0
+    while code <= 12
+        let t = ggufval.value_type_of_code(code)!
+        test.assert_eq(ggufval.value_type_code(t), code)
+        test.assert(str.len(ggufval.value_type_name(t)) > 0)
+        if ggufval.is_integer_type(t)
+            integers = integers + 1
+        if ggufval.is_unsigned_type(t)
+            unsigned = unsigned + 1
+        if ggufval.is_fixed_width(t)
+            fixed = fixed + 1
+            test.assert(ggufval.scalar_width(t) > 0)
+        code = code + 1
+    test.assert_eq(integers, 8)
+    test.assert_eq(unsigned, 4)
+    // Every type but STRING and ARRAY, whose size is not a width.
+    test.assert_eq(fixed, 11)
+    test.assert_eq(ggufval.scalar_width(GgufTypeString), 0)
+    test.assert_eq(ggufval.scalar_width(GgufTypeArray), 0)
+
+    test.case("and a fourteenth code is not one of the thirteen")
+    match ggufval.value_type_of_code(13)
+        Ok(t)  => test.fail("code 13 answered ${ggufval.value_type_name(t)}")
+        Err(f) => test.assert(f.message() != "")
+    match ggufval.value_type_of_code(-1)
+        Ok(t)  => test.fail("code -1 answered ${ggufval.value_type_name(t)}")
+        Err(f) => test.assert(f.message() != "")
+    test.assert_eq(ggufval.max_array_depth(), 8)
+
+    test.case("each shape of value answers its own kind and describes itself")
+    let n = GgufNum(GgufTypeUint32, 7)
+    let x = GgufReal(GgufTypeFloat32, 2.5)
+    let f = GgufReal(GgufTypeFloat64, 2.5)
+    let b = GgufFlag(true)
+    let s = GgufText("a-template")
+    let xs = GgufList(GgufTypeString, [GgufText("a"), GgufText("b")])
+    let nested = GgufList(GgufTypeArray, [xs])
+
+    test.assert_eq(ggufval.value_kind(n), GgufTypeUint32)
+    test.assert_eq(ggufval.value_kind(x), GgufTypeFloat32)
+    test.assert_eq(ggufval.value_kind(f), GgufTypeFloat64)
+    test.assert_eq(ggufval.value_kind(b), GgufTypeBool)
+    test.assert_eq(ggufval.value_kind(s), GgufTypeString)
+    test.assert_eq(ggufval.value_kind(xs), GgufTypeArray)
+    test.assert_eq(ggufval.value_depth(n), 0)
+    test.assert_eq(ggufval.value_depth(xs), 1)
+    test.assert_eq(ggufval.value_depth(nested), 2)
+    test.assert(str.len(ggufval.describe(n)) > 0)
+    test.assert(str.len(ggufval.describe(x)) > 0)
+    test.assert(str.len(ggufval.describe(f)) > 0)
+    test.assert_eq(ggufval.describe(b), "true")
+    test.assert_eq(ggufval.describe(GgufFlag(false)), "false")
+    test.assert(str.len(ggufval.describe(s)) > 0)
+    test.assert(str.len(ggufval.describe(xs)) > 0)
+    test.assert_eq(ggufval.encoded_bytes(n, 3)!, 4 + 4)
+    test.assert_eq(ggufval.encoded_bytes(s, 3)!, 4 + 8 + 10)
+    test.assert_eq(ggufval.encoded_bytes(xs, 3)!, 4 + 4 + 8 + 2 * (8 + 1))
+    test.assert_eq(ggufval.kv_bytes(GgufKv { key: "k", value: s }, 3)!,
+                   8 + 1 + ggufval.encoded_bytes(s, 3)!)
+
+    test.case("a getter handed the wrong kind answers nothing rather than a coercion")
+    test.assert_some(ggufval.as_int(n))
+    test.assert_none(ggufval.as_int(x))
+    test.assert_none(ggufval.as_int(b))
+    test.assert_none(ggufval.as_int(s))
+    test.assert_none(ggufval.as_int(xs))
+    test.assert_some(ggufval.as_float(x))
+    test.assert_some(ggufval.as_float(f))
+    test.assert_none(ggufval.as_float(n))
+    test.assert_none(ggufval.as_float(s))
+    test.assert_some(ggufval.as_bool(b))
+    test.assert_none(ggufval.as_bool(n))
+    test.assert_some(ggufval.as_str(s))
+    test.assert_none(ggufval.as_str(n))
+    test.assert_some(ggufval.as_list(xs))
+    test.assert_none(ggufval.as_list(s))
+    test.assert_some(ggufval.as_str_list(xs))
+    test.assert_none(ggufval.as_str_list(s))
+    test.assert_none(ggufval.as_str_list(nested))
+    test.assert_none(ggufval.as_int_list(xs))
+    test.assert_none(ggufval.as_int_list(n))
+    test.assert_none(ggufval.as_float_list(xs))
+    test.assert_none(ggufval.as_float_list(n))
+
+    test.case("a writer refuses an array nested past the bound, not one at it")
+    var deep = GgufText("x")
+    var depth = 0
+    while depth < 10
+        deep = GgufList(GgufTypeArray, [deep])
+        depth = depth + 1
+    test.assert_eq(ggufval.value_depth(deep), 10)
+    match ggufwrite.push_kv(ggufwrite.default_writer(),
+                            GgufKv { key: "general.nodes", value: deep })
+        Ok(_)  => test.fail("an array ten deep was written")
+        Err(f) => test.assert_eq(gguferr.fault_stage(f), "metadata")
+
+// ── the metadata getters, on the miss and the mistype ───────────────
+
+@test
+fn test_every_getter_answers_the_miss_and_the_wrong_type() [io]
+    let m = ggufmeta.of_entries([
+        GgufKv { key: "general.architecture", value: GgufText("llama") },
+        GgufKv { key: "llama.block_count", value: GgufNum(GgufTypeUint32, 32) },
+        GgufKv { key: "general.alignment", value: GgufText("sixty-four") },
+        GgufKv { key: "general.name", value: GgufText("first") },
+        GgufKv { key: "general.name", value: GgufText("second") },
+        GgufKv { key: "general.score", value: GgufReal(GgufTypeFloat64, 0.5) },
+        GgufKv { key: "llama.rope.freq_base", value: GgufReal(GgufTypeFloat32, 1.0e4) },
+        GgufKv { key: "general.flag", value: GgufFlag(true) },
+        GgufKv { key: "general.tokens", value: GgufList(GgufTypeString,
+                                                        [GgufText("a")]) },
+        GgufKv { key: "general.ids", value: GgufList(GgufTypeUint32,
+                                                     [GgufNum(GgufTypeUint32, 1)]) },
+        GgufKv { key: "general.rates", value: GgufList(GgufTypeFloat32,
+                                                       [GgufReal(GgufTypeFloat32, 0.5)]) }])
+
+    test.case("a key that is not there is a fault, not a zero")
+    test.assert_none(ggufmeta.find(m, "general.description"))
+    test.assert(ggufmeta.has(m, "general.name"))
+    test.assert(not ggufmeta.has(m, "general.description"))
+    test.assert_eq(ggufmeta.count(m), 11)
+    match ggufmeta.int_at(m, "general.description")
+        Ok(n)  => test.fail("an absent key answered ${n}")
+        Err(f) => test.assert(str.contains(f.message(), "general.description"))
+    match ggufmeta.float_at(m, "general.description")
+        Ok(x)  => test.fail("an absent key answered ${x}")
+        Err(f) => test.assert(f.message() != "")
+    match ggufmeta.str_at(m, "general.description")
+        Ok(s)  => test.fail("an absent key answered '${s}'")
+        Err(f) => test.assert(f.message() != "")
+    match ggufmeta.bool_at(m, "general.description")
+        Ok(b)  => test.fail("an absent key answered ${b}")
+        Err(f) => test.assert(f.message() != "")
+    match ggufmeta.list_at(m, "general.description")
+        Ok(pair) => test.fail("an absent key answered ${list.len(pair.1)} item(s)")
+        Err(f)   => test.assert(f.message() != "")
+    match ggufmeta.str_list_at(m, "general.description")
+        Ok(xs) => test.fail("an absent key answered ${list.len(xs)} string(s)")
+        Err(f) => test.assert(f.message() != "")
+    match ggufmeta.int_list_at(m, "general.description")
+        Ok(xs) => test.fail("an absent key answered ${list.len(xs)} integer(s)")
+        Err(f) => test.assert(f.message() != "")
+    match ggufmeta.float_list_at(m, "general.description")
+        Ok(xs) => test.fail("an absent key answered ${list.len(xs)} float(s)")
+        Err(f) => test.assert(f.message() != "")
+
+    test.case("a key that is there at the wrong type says the type it holds")
+    match ggufmeta.float_at(m, "llama.block_count")
+        Ok(x)  => test.fail("an integer key answered ${x}")
+        Err(f) => test.assert(str.contains(f.message(), "float"))
+    match ggufmeta.str_at(m, "llama.block_count")
+        Ok(s)  => test.fail("an integer key answered '${s}'")
+        Err(f) => test.assert(f.message() != "")
+    match ggufmeta.int_at(m, "general.architecture")
+        Ok(n)  => test.fail("a string key answered ${n}")
+        Err(f) => test.assert(f.message() != "")
+    match ggufmeta.bool_at(m, "general.architecture")
+        Ok(b)  => test.fail("a string key answered ${b}")
+        Err(f) => test.assert(f.message() != "")
+    match ggufmeta.int_list_at(m, "general.architecture")
+        Ok(xs) => test.fail("a string answered ${list.len(xs)} integer(s)")
+        Err(f) => test.assert(f.message() != "")
+    match ggufmeta.float_list_at(m, "general.tokens")
+        Ok(xs) => test.fail("a list of strings answered ${list.len(xs)} float(s)")
+        Err(f) => test.assert(f.message() != "")
+    match ggufmeta.str_list_at(m, "general.ids")
+        Ok(xs) => test.fail("a list of integers answered ${list.len(xs)} string(s)")
+        Err(f) => test.assert(f.message() != "")
+
+    test.case("and each family getter answers the type it is the family of")
+    // The unwrap is bound before the tuple's position is read.  Written
+    // as one expression — `list_at(m, k)!.1` — the list is right and is
+    // never released: every verdict green and `the run leaked`, exit 23.
+    let tokens = ggufmeta.list_at(m, "general.tokens")!
+    test.assert_eq(tokens.0, GgufTypeString)
+    test.assert_eq(list.len(tokens.1), 1)
+    test.assert_eq(list.len(ggufmeta.str_list_at(m, "general.tokens")!), 1)
+    test.assert_eq(list.len(ggufmeta.int_list_at(m, "general.ids")!), 1)
+    test.assert_eq(list.len(ggufmeta.float_list_at(m, "general.rates")!), 1)
+
+    test.case("a duplicate key is reported and the first one answers")
+    test.assert_eq(list.len(ggufmeta.duplicates(m)), 1)
+    test.assert_eq(ggufmeta.str_at(m, "general.name")!, "first")
+    test.assert_eq(list.len(ggufmeta.keys(m)), 11)
+    test.assert_eq(list.len(ggufmeta.entries_of(m)), 11)
+
+    test.case("a prefix selects the architecture's own keys")
+    test.assert_eq(list.len(ggufmeta.prefixed(m, "llama.")), 2)
+    test.assert_eq(list.len(ggufmeta.prefixed(m, "tokenizer.")), 0)
+    test.assert_eq(ggufmeta.arch_key("llama", "block_count"), ggufmeta.key_block_count("llama"))
+    test.assert_eq(ggufmeta.key_alignment(), "general.alignment")
+    test.assert_eq(ggufmeta.key_architecture(), "general.architecture")
+    test.assert_eq(ggufmeta.key_chat_template(), "tokenizer.chat_template")
+
+    test.case("the forgiving getters fall back where the strict ones refuse")
+    test.assert_eq(ggufmeta.int_or(m, "general.description", 42), 42)
+    test.assert_eq(ggufmeta.int_or(m, "llama.block_count", 0), 32)
+    test.assert_approx(ggufmeta.float_or(m, "general.description", 1.5), 1.5, 0.0)
+    test.assert(ggufmeta.bool_or(m, "general.description", true))
+    test.assert_eq(ggufmeta.str_or(m, "general.description", "none"), "none")
+
+    test.case("an alignment that is not a number is a fault, not a default")
+    match ggufmeta.alignment(m)
+        Ok(n)  => test.fail("a string alignment read as ${n}")
+        Err(f) => test.assert(str.contains(f.message(), "general.alignment"))
+    test.assert_eq(ggufmeta.architecture(m)!, "llama")
+    test.assert_none(ggufmeta.chat_template(m))
+
+// ── every fault names a stage and a position ────────────────────────
+
+@test
+fn test_every_fault_names_its_stage_and_its_position() [io]
+    let faults = [
+        GgufBadMagic(1234),
+        GgufUnsupportedVersion(9),
+        GgufTruncated(16, 8, 2),
+        GgufBadValueType(14),
+        GgufBadTensorType(99),
+        GgufArrayTooDeep(17),
+        GgufWrongValueType("general.name", "string", "uint32"),
+        GgufKeyNotFound("general.description"),
+        GgufBadAlignment(48),
+        GgufBadRank("w", 0),
+        GgufMisalignedTensor("w", 4096, 32),
+        GgufRaggedRow("w", 100, 256),
+        GgufCountOverflow("metadata_kv_count", 4611686018427387904),
+        GgufOutputFull(64, 16),
+        GgufUnsignedOverflow("tensor offset", 64)]
+
+    test.case("all fifteen answer a message, a stage and a position")
+    test.assert_eq(list.len(faults), 15)
+    for f in faults
+        test.assert(str.len(f.message()) > 0)
+        test.assert(str.len(gguferr.fault_stage(f)) > 0)
+        test.assert(gguferr.fault_offset(f) >= -1)
+
+    test.case("the four stages are named, and a caller's own mistakes are not corruption")
+    test.assert_eq(gguferr.fault_stage(GgufBadMagic(1234)), "header")
+    test.assert_eq(gguferr.fault_stage(GgufUnsupportedVersion(9)), "header")
+    test.assert_eq(gguferr.fault_stage(GgufBadValueType(14)), "metadata")
+    test.assert_eq(gguferr.fault_stage(GgufKeyNotFound("k")), "metadata")
+    test.assert_eq(gguferr.fault_stage(GgufRaggedRow("w", 100, 256)), "tensors")
+    test.assert_eq(gguferr.fault_stage(GgufUnsignedOverflow("x", 64)), "tensors")
+    test.assert_eq(gguferr.fault_stage(GgufOutputFull(64, 16)), "write")
+    test.assert(gguferr.is_corrupt(GgufBadMagic(1234)))
+    test.assert(not gguferr.is_corrupt(GgufOutputFull(64, 16)))
+    test.assert(not gguferr.is_corrupt(GgufKeyNotFound("k")))
+    test.assert_eq(gguferr.fault_offset(GgufTruncated(16, 8, 2)), 16)
+    test.assert_eq(gguferr.fault_offset(GgufBadMagic(1234)), 0)
+    test.assert_eq(gguferr.fault_offset(GgufMisalignedTensor("w", 4096, 32)), 4096)
+    test.assert_eq(gguferr.fault_offset(GgufKeyNotFound("k")), -1)
+
+// ── the header, in both orders and in the versions nobody writes ────
+
+@test
+fn test_the_header_reads_in_both_orders_and_refuses_what_is_not_there() [io]
+    test.case("a big-endian version 3 header is read as one")
+    match ggufread.parse_index(big_endian_file())
+        Ok(ix) =>
+            test.assert_eq(ggufhdr.order_name(ix.header.order), "big-endian")
+            test.assert_eq(ix.header.version, 3)
+            test.assert_eq(ix.alignment, 32)
+        Err(f) => test.fail(f.message())
+
+    test.case("a version 1 header is sixteen bytes and its counts are four")
+    test.assert_eq(ggufhdr.header_bytes(1)!, 16)
+    test.assert_eq(ggufhdr.count_width(1)!, 4)
+    test.assert_eq(ggufhdr.header_bytes(3)!, 24)
+    test.assert_eq(ggufhdr.count_width(3)!, 8)
+    test.assert_eq(ggufhdr.default_alignment(), 32)
+    test.assert_eq(ggufhdr.latest_version(), 3)
+    test.assert_eq(list.len(ggufhdr.supported_versions()), 3)
+    test.assert_eq(ggufhdr.order_name(GgufLittleEndian), "little-endian")
+    test.assert_eq(ggufhdr.order_name(GgufBigEndian), "big-endian")
+    test.assert_eq(ggufhdr.magic_le(), 1179993927)
+    test.assert_eq(ggufhdr.version_range().at, 4)
+    test.assert_eq(ggufhdr.probe_range().len, 24)
+    test.assert_eq(ggufhdr.header_range(1)!.len, 16)
+    match ggufhdr.count_width(9)
+        Ok(w)  => test.fail("version 9 has a count width of ${w}")
+        Err(f) => test.assert_eq(gguferr.fault_stage(f), "header")
+    match ggufhdr.header_bytes(9)
+        Ok(n)  => test.fail("version 9 has a header of ${n} bytes")
+        Err(f) => test.assert(f.message() != "")
+
+    test.case("the header is refused at every field it can be cut inside")
+    let full = little_endian_file(3)
+    var cut = 4
+    while cut < 24
+        match ggufread.parse_index(bytes.slice(full, 0, cut))
+            Ok(ix) => test.fail("${cut} bytes parsed as v${ix.header.version}")
+            Err(f) => test.assert(gguferr.is_corrupt(f))
+        cut = cut + 4
+
+    test.case("and a version nobody writes is refused rather than read as three")
+    match ggufread.parse_index(little_endian_file(9))
+        Ok(ix) => test.fail("version 9 parsed as v${ix.header.version}")
+        Err(f) =>
+            test.assert(str.contains(f.message(), "9"))
+            test.assert_eq(gguferr.fault_stage(f), "header")
+
+    test.case("a magic that is not GGUF")
+    test.assert(ggufhdr.is_gguf(bytes.from_str("GGUF")))
+    test.assert(not ggufhdr.is_gguf(bytes.zeros(8)))
+    test.assert(not ggufhdr.is_gguf(bytes.from_str("GG")))
+    match ggufread.parse_index(bytes.zeros(24))
+        Ok(ix) => test.fail("zeros parsed as v${ix.header.version}")
+        Err(f) =>
+            test.assert_eq(gguferr.fault_stage(f), "header")
+            test.assert_eq(gguferr.fault_offset(f), 0)
+
+    test.case("align_up rounds to the alignment and refuses one that is not")
+    test.assert_eq(ggufhdr.align_up(220, 64)!, 256)
+    test.assert_eq(ggufhdr.align_up(256, 64)!, 256)
+    test.assert_eq(ggufhdr.align_up(0, 64)!, 0)
+    test.assert(ggufhdr.alignment_is_valid(32))
+    test.assert(not ggufhdr.alignment_is_valid(48))
+    test.assert(not ggufhdr.alignment_is_valid(0))
+    match ggufhdr.align_up(220, 48)
+        Ok(n)  => test.fail("a misaligned file rounded to ${n}")
+        Err(f) => test.assert(gguferr.is_corrupt(f))
+
+    test.case("a range knows where it ends, whether it fits and whether it overlaps")
+    test.assert_eq(ggufrange.range_end(ggufrange.range(4, 6)), 10)
+    test.assert(ggufrange.range_fits(ggufrange.range(4, 6), 10))
+    test.assert(not ggufrange.range_fits(ggufrange.range(4, 7), 10))
+    test.assert(ggufrange.overlaps(ggufrange.range(0, 8), ggufrange.range(7, 8)))
+    test.assert(not ggufrange.overlaps(ggufrange.range(0, 8), ggufrange.range(8, 8)))
+    test.assert(not ggufrange.overlaps(ggufrange.range(0, 0), ggufrange.range(0, 0)))
+    test.assert_eq(ggufrange.join(ggufrange.range(0, 8), ggufrange.range(8, 4)).len, 12)
+    test.assert_eq(ggufrange.empty(9).len, 0)
+    match ggufrange.sub(ggufrange.range(10, 10), 4, 4)
+        Ok(r)  => test.assert_eq(r.at, 14)
+        Err(f) => test.fail(f.message())
+    match ggufrange.sub(ggufrange.range(10, 10), 4, 12)
+        Ok(r)  => test.fail("a sub-range past the end answered ${r.at}")
+        Err(f) => test.assert(gguferr.is_corrupt(f))
+    match ggufrange.slice(bytes.zeros(8), ggufrange.range(4, 4))
+        Ok(b)  => test.assert_eq(bytes.len(b), 4)
+        Err(f) => test.fail(f.message())
+    match ggufrange.slice(bytes.zeros(8), ggufrange.range(4, 8))
+        Ok(b)  => test.fail("a range past the end cut ${bytes.len(b)} byte(s)")
+        Err(f) => test.assert(gguferr.is_corrupt(f))
+
+// ── the writer ──────────────────────────────────────────────────────
+
+@test
+fn test_the_writer_builds_a_file_the_reader_reads_back() [io]
+    var w = ggufwrite.default_writer()
+    w = ggufwrite.push_kvs(w, [
+        GgufKv { key: "general.architecture", value: GgufText("llama") },
+        GgufKv { key: "general.name", value: GgufText("named-once") }])!
+    w = ggufwrite.set_kv(w, "general.name", GgufText("named-twice"))!
+    w = ggufwrite.push_kv(w, GgufKv { key: "general.file_type",
+                                      value: GgufNum(GgufTypeUint32, 2) })!
+    w = ggufwrite.drop_kv(w, "general.architecture")
+    w = ggufwrite.push_tensors(w, [
+        GgufTensorInfo { name: "w", dims: [4], kind: GgufF32, offset: 0 }])!
+
+    test.case("the writer sizes the index it is going to write")
+    let bound = ggufwrite.index_bound(w)!
+    test.assert_eq(ggufwrite.data_at(w)!, bound)
+    // The header, the two entries that survived the set and drop, and
+    // one tensor-info entry — rounded up to the alignment the writer
+    // declared.
+    test.assert_eq(bound, ggufhdr.align_up(24 + (8 + 12 + 4 + 8 + 10)
+                                              + (8 + 18 + 4 + 4)
+                                              + (8 + 1 + 4 + 8 + 4 + 8),
+                                              32)!)
+    test.assert_eq(list.len(ggufwrite.planned_offsets(w)!), 1)
+    test.assert_eq(ggufwrite.planned_offsets(w)![0], 0)
+
+    test.case("and the file it writes is one the reader reads back")
+    let built = ggufwrite.finish(w)!
+    test.assert_eq(bytes.len(built), bound)
+    match ggufread.parse_index(built)
+        Ok(ix) =>
+            test.assert_eq(ggufread.index_range(ix).len, bound)
+            test.assert_eq(list.len(ix.meta.entries), 2)
+            test.assert_eq(ggufmeta.str_at(ix.meta, "general.name")!, "named-twice")
+            test.assert(not ggufmeta.has(ix.meta, "general.architecture"))
+            test.assert_eq(ggufmeta.int_at(ix.meta, "general.file_type")!, 2)
+            test.assert_eq(list.len(ix.tensors), 1)
+            test.assert_eq(ggufread.tensor_range(ix, "w")!.at, bound)
+            test.assert_eq(ggufread.tensor_range(ix, "w")!.len, 16)
+        Err(f) => test.fail(f.message())
+
+    test.case("a buffer with no room is a sizing answer, not a corrupt file")
+    var small = bytes.zeros(16)
+    match ggufwrite.write_into(w, small, 16)
+        Ok(n)  => test.fail("${n} byte(s) written into room for sixteen")
+        Err(f) =>
+            test.assert(not gguferr.is_corrupt(f))
+            test.assert_eq(gguferr.fault_stage(f), "write")
+    // A room larger than the buffer is the buffer's length, not an
+    // overrun: the writer takes the smaller of the two.
+    var exactly = bytes.zeros(bound)
+    match ggufwrite.write_into(w, exactly, bound + 64)
+        Ok(n)  => test.assert_eq(n, bound)
+        Err(f) => test.fail(f.message())
+    match ggufread.parse_index(exactly)
+        Ok(ix) => test.assert_eq(ggufread.tensor_range(ix, "w")!.len, 16)
+        Err(f) => test.fail(f.message())
+
+@test
+fn test_the_writer_answers_the_order_and_the_alignment_it_was_asked_for() [io]
+    test.case("an alignment the file declares is written and the offsets follow it")
+    var w = ggufwrite.writer(3, GgufLittleEndian, 64, true)!
+    w = ggufwrite.push_tensors(w, [
+        GgufTensorInfo { name: "w", dims: [4], kind: GgufF32, offset: 0 },
+        GgufTensorInfo { name: "q", dims: [32, 2], kind: GgufQ8_0, offset: 0 }])!
+    let offsets = ggufwrite.planned_offsets(w)!
+    test.assert_eq(list.len(offsets), 2)
+    test.assert_eq(offsets[0], 0)
+    test.assert_eq(offsets[1], 64)
+    let bound = ggufwrite.index_bound(w)!
+    let built = ggufwrite.finish(w)!
+    test.assert_eq(bytes.len(built), bound)
+    match ggufread.parse_index(built)
+        Ok(ix) =>
+            test.assert_eq(ix.alignment, 64)
+            test.assert_eq(ix.data_at, bound)
+            test.assert_eq(ggufread.tensor_range(ix, "w")!.at, bound)
+            test.assert_eq(ggufread.tensor_range(ix, "w")!.len, 16)
+            test.assert_eq(ggufread.tensor_range(ix, "q")!.at, bound + 64)
+            test.assert_eq(ggufread.tensor_range(ix, "q")!.len, 68)
+        Err(f) => test.fail(f.message())
+
+    test.case("a big-endian file is version three's, and the writer says so")
+    match ggufwrite.writer(2, GgufBigEndian, 32, false)
+        Ok(_)  => test.fail("a version 2 big-endian writer was allowed")
+        Err(f) => test.assert(str.contains(f.message(), "2"))
+    match ggufwrite.writer(4, GgufLittleEndian, 32, false)
+        Ok(_)  => test.fail("a version 4 writer was allowed")
+        Err(f) => test.assert(f.message() != "")
+    match ggufwrite.writer(3, GgufLittleEndian, 48, false)
+        Ok(_)  => test.fail("an alignment of forty-eight was allowed")
+        Err(f) => test.assert(gguferr.is_corrupt(f))
+
+    test.case("a big-endian writer emits a file the reader reads in that order")
+    var be = ggufwrite.writer(3, GgufBigEndian, 32, false)!
+    be = ggufwrite.push_kvs(be, [
+        GgufKv { key: "general.name", value: GgufText("big") },
+        GgufKv { key: "general.file_type", value: GgufNum(GgufTypeUint32, 2) },
+        GgufKv { key: "general.score", value: GgufReal(GgufTypeFloat64, 0.5) },
+        GgufKv { key: "general.flag", value: GgufFlag(true) },
+        GgufKv { key: "general.tokens", value: GgufList(GgufTypeInt32, [
+            GgufNum(GgufTypeInt32, -1), GgufNum(GgufTypeInt32, 2)]) }])!
+    be = ggufwrite.push_tensor(be, GgufTensorInfo { name: "w", dims: [4],
+                                                    kind: GgufF32, offset: 0 })!
+    let out = ggufwrite.finish(be)!
+    match ggufread.parse_index(out)
+        Ok(ix) =>
+            test.assert_eq(ggufhdr.order_name(ix.header.order), "big-endian")
+            test.assert_eq(ggufmeta.str_at(ix.meta, "general.name")!, "big")
+            test.assert_eq(ggufmeta.bool_at(ix.meta, "general.flag")!, true)
+            test.assert_approx(ggufmeta.float_at(ix.meta, "general.score")!, 0.5, 0.0)
+            test.assert_eq(list.len(ggufmeta.int_list_at(ix.meta, "general.tokens")!), 2)
+        Err(f) => test.fail(f.message())
+
+    test.case("a rewriter starts from an index and keeps its version and order")
+    match ggufwrite.rewriter(ggufread.parse_index(little_endian_file(3))!)
+        Ok(r)  =>
+            test.assert_eq(r.version, 3)
+            test.assert_eq(ggufhdr.order_name(r.order), "little-endian")
+            test.assert_eq(r.alignment, 32)
+        Err(f) => test.fail(f.message())
+
+    test.case("a tensor the format has no room for is refused where it is pushed")
+    match ggufwrite.push_tensor(ggufwrite.default_writer(),
+                                GgufTensorInfo { name: "r", dims: [1, 1, 1, 1, 1],
+                                                 kind: GgufF32, offset: 0 })
+        Ok(_)  => test.fail("a rank-5 tensor was pushed")
+        Err(f) => test.assert_eq(ggufinfo_stage(f), "tensors")
+    match ggufwrite.push_tensor(ggufwrite.default_writer(),
+                                GgufTensorInfo { name: "r", dims: [31],
+                                                 kind: GgufQ4_0, offset: 0 })
+        Ok(_)  => test.fail("a ragged row was pushed")
+        Err(f) => test.assert(gguferr.is_corrupt(f))
+
+// ── the reader's own loop ───────────────────────────────────────────
+
+@test
+fn test_the_reader_walks_a_file_one_ask_at_a_time() [io]
+    let full = walk_fixture()
+
+    test.case("the first ask is the header probe, and an empty answer is a truncation")
+    let r0 = ggufread.reader()
+    test.assert_eq(ggufread.stage_name(r0), "header")
+    test.assert_eq(ggufread.need(r0).at, 0)
+    test.assert_eq(ggufread.need(r0).len, 24)
+    test.assert_eq(ggufread.entries_seen(r0), 0)
+    test.assert_eq(ggufread.tensors_seen(r0), 0)
+    test.assert(not ggufread.is_done(r0))
+    match ggufread.offer(r0, bytes.zeros(0))
+        Ok(r)  => test.fail("an empty chunk left the reader at ${ggufread.stage_name(r)}")
+        Err(f) => test.assert(gguferr.is_corrupt(f))
+
+    test.case("the loop answers the ask with the ask, and the stages are named")
+    var r = ggufread.reader()
+    var asks = 0
+    var saw_header = false
+    var saw_metadata = false
+    var saw_tensors = false
+    var guard = 0
+    while not ggufread.is_done(r) and guard < 16
+        let stage = ggufread.stage_name(r)
+        if stage == "header"
+            saw_header = true
+        if stage == "metadata"
+            saw_metadata = true
+        if stage == "tensors"
+            saw_tensors = true
+        let ask = ggufread.need(r)
+        test.assert(ask.len > 0)
+        match ggufread.offer(r, bytes.slice(full, ask.at, ask.at + ask.len))
+            Ok(next) =>
+                r = next
+            Err(f)   => test.fail(f.message())
+        asks = asks + 1
+        guard = guard + 1
+    test.assert(guard < 16)
+    test.assert(asks > 4)
+    test.assert(saw_header)
+    test.assert(saw_metadata)
+    test.assert(saw_tensors)
+    test.assert_eq(ggufread.stage_name(r), "done")
+    test.assert_eq(ggufread.entries_seen(r), 2)
+    test.assert_eq(ggufread.tensors_seen(r), 1)
+
+    test.case("a finished reader takes an empty chunk and nothing else")
+    test.assert(ggufread.is_done(r))
+    match ggufread.offer(r, bytes.zeros(0))
+        Ok(_)  => test.assert(true)
+        Err(f) => test.fail(f.message())
+    match ggufread.offer(r, bytes.zeros(4))
+        Ok(_)  => test.fail("four bytes were offered to a finished reader")
+        Err(f) => test.assert(f.message() != "")
+
+    test.case("and the index it answers is the one the one-shot call answers")
+    let ix = ggufread.index_of(r)!
+    test.assert_eq(ix.header.version, 3)
+    test.assert_eq(ix.data_at, 128)
+    test.assert_eq(ggufread.index_range(ix).len, 128)
+    test.assert_eq(ggufread.data_range(ix, 256).len, 128)
+    test.assert_eq(ggufread.data_range(ix, -1).len, -1)
+    // The blob's length the table accounts for, rounded up to the
+    // alignment: one sixteen-byte tensor, so thirty-two.
+    test.assert_eq(ggufread.check_index(ix, 256)!, 32)
+    match ggufread.check_index(ix, 128)
+        Ok(n)  => test.fail("an index-only file checked out at ${n} byte(s)")
+        Err(f) => test.assert(gguferr.is_corrupt(f))
+    match ggufread.check_index(ix, 40)
+        Ok(n)  => test.fail("a file smaller than its index checked out at ${n}")
+        Err(f) => test.assert(gguferr.is_corrupt(f))
+    match ggufread.tensor_range(ix, "absent")
+        Ok(t)  => test.fail("a tensor nothing declares answered ${t.at}")
+        Err(f) => test.assert_eq(gguferr.fault_stage(f), "metadata")
+
+    test.case("and an index asked for before the loop ended is where it stopped")
+    match ggufread.index_of(ggufread.reader())
+        Ok(ix) => test.fail("a reader with no header answered v${ix.header.version}")
+        Err(f) => test.assert(gguferr.is_corrupt(f))
+
+    test.case("a source is the same machine, so the same file reads the same way")
+    let src = Buffer.from_bytes(bytes.to_byte_list(full))
+    match ggufread.read_index(src)
+        Ok(ix) =>
+            test.assert_eq(ix.data_at, 128)
+            test.assert_eq(list.len(ix.tensors), 1)
+            test.assert_eq(ggufread.tensor_range(ix, "w")!.at, 128)
+        Err(f) => test.fail(f.message())
+    src.drop()
+    let short = Buffer.from_bytes(bytes.to_byte_list(bytes.slice(full, 0, 40)))
+    match ggufread.read_index(short)
+        Ok(ix) => test.fail("a truncated source parsed as v${ix.header.version}")
+        Err(f) => test.assert(gguferr.is_corrupt(f))
+    short.drop()
+
+// ── ggufinfo's own refusals ─────────────────────────────────────────
+
+@test
+fn test_the_tensor_table_refuses_the_rank_the_row_and_the_alignment() [io]
+    let info = GgufTensorInfo { name: "w", dims: [4, 4], kind: GgufF32, offset: 0 }
+
+    test.case("a shape answers its count, its row and its rank")
+    test.assert_eq(ggufinfo.max_rank(), 4)
+    test.assert_eq(ggufinfo.rank(info), 2)
+    test.assert_eq(ggufinfo.element_count(info), 16)
+    test.assert_eq(ggufinfo.row_elements(info), 4)
+    test.assert_eq(ggufinfo.row_count(info), 4)
+    test.assert_eq(ggufinfo.tensor_bytes(info)!, 64)
+    test.assert_eq(ggufinfo.entry_bytes(info, 3)!, 8 + 1 + 4 + 2 * 8 + 4 + 8)
+    test.assert_eq(ggufinfo.entry_bytes(info, 1)!, 4 + 1 + 4 + 2 * 4 + 4 + 8)
+    let flat = GgufTensorInfo { name: "w", dims: [], kind: GgufF32, offset: 0 }
+    test.assert_eq(ggufinfo.element_count(flat), 1)
+    test.assert_eq(ggufinfo.row_elements(flat), 0)
+
+    test.case("a row index below zero is refused rather than wrapped")
+    match ggufinfo.row_range(info, 0, 4)
+        Ok(r)  => test.assert(r.at == 64 and r.len == 16)
+        Err(f) => test.fail(f.message())
+    match ggufinfo.row_range(info, 0, -1)
+        Ok(r)  => test.fail("a row at ${r.at}")
+        Err(f) => test.assert(gguferr.is_corrupt(f))
+
+    test.case("a table entry that breaks the format is refused by validate")
+    match ggufinfo.validate(info, 32)
+        Ok(n)  => test.assert_eq(n, 64)
+        Err(f) => test.fail(f.message())
+    match ggufinfo.validate(info, 48)
+        Ok(_)  => test.fail("a table under a bad alignment validated")
+        Err(f) => test.assert(gguferr.is_corrupt(f))
+    match ggufinfo.validate(flat, 32)
+        Ok(_)  => test.fail("a rank-0 entry validated")
+        Err(f) => test.assert(gguferr.is_corrupt(f))
+    match ggufinfo.validate(GgufTensorInfo { name: "w", dims: [4, -1], kind: GgufF32,
+                                             offset: 0 },
+                                             32)
+        Ok(_)  => test.fail("a negative dimension validated")
+        Err(f) => test.assert(gguferr.is_corrupt(f))
+    match ggufinfo.validate(GgufTensorInfo { name: "w", dims: [31], kind: GgufQ4_0,
+                                             offset: 0 },
+                                             32)
+        Ok(_)  => test.fail("a ragged row validated")
+        Err(f) => test.assert(gguferr.is_corrupt(f))
+    match ggufinfo.validate(GgufTensorInfo { name: "w", dims: [32], kind: GgufQ4_0,
+                                             offset: 4 },
+                                             32)
+        Ok(_)  => test.fail("a misaligned offset validated")
+        Err(f) => test.assert(gguferr.is_corrupt(f))
+
+    test.case("the table's own lookups keep the order the file wrote")
+    let table = [GgufTensorInfo { name: "b", dims: [4], kind: GgufF32, offset: 64 },
+                 GgufTensorInfo { name: "a", dims: [4], kind: GgufF32, offset: 0 }]
+    test.assert_some(ggufinfo.find(table, "a"))
+    test.assert_none(ggufinfo.find(table, "z"))
+    test.assert_eq(list.len(ggufinfo.names(table)), 2)
+    test.assert_eq(ggufinfo.by_offset(table)[0].name, "a")
+    test.assert_eq(list.len(ggufinfo.with_prefix(table, "a")), 1)
+    test.assert_eq(ggufinfo.data_bytes(table, 32)!, 96)
+    match ggufinfo.check_layout(table, 32, 80)
+        Ok(n)  => test.assert_eq(n, 96)
+        Err(f) => test.fail(f.message())
+    match ggufinfo.check_layout(table, 32, 40)
+        Ok(n)  => test.fail("a short blob checked out at ${n}")
+        Err(f) => test.assert(gguferr.is_corrupt(f))
+    match ggufinfo.check_layout([GgufTensorInfo { name: "b", dims: [4], kind: GgufF32,
+                                                  offset: 0 },
+                                 GgufTensorInfo { name: "a", dims: [4], kind: GgufF32,
+                                                  offset: 0 }],
+                                                  32, -1)
+        Ok(n)  => test.fail("two tensors on one byte checked out at ${n}")
+        Err(f) => test.assert(gguferr.is_corrupt(f))
+    test.assert_eq(list.len(ggufinfo.type_histogram(table)), 1)
+
+// ── helpers ─────────────────────────────────────────────────────────
+
+fn ggufinfo_stage(f: GgufFault) -> Str
+    gguferr.fault_stage(f)
+
+// A version 3 little-endian file with no metadata and no tensors.
+fn little_endian_file(version: Int) -> Bytes
+    var c = bytes.cursor_le(bytes.zeros(64))
+    c.put_bytes(bytes.from_str("GGUF"))
+    c.put_u32(version)
+    c.put_u64(0)
+    c.put_u64(0)
+    c.finish()
+
+// A version 3 big-endian file with no metadata and no tensors.
+fn big_endian_file() -> Bytes
+    var c = bytes.cursor_be(bytes.zeros(64))
+    c.put_bytes(bytes.from_str("GGUF"))
+    c.put_u32(3)
+    c.put_u64(0)
+    c.put_u64(0)
+    c.finish()
+
+// A version 3 little-endian file with two metadata entries and one
+// tensor, laid out by hand so the reader's asks have a real file to
+// walk.
+//
+//     0  24   header — GGUF, version 3, one tensor, two metadata entries
+//    24  25   general.a  UINT32, 7
+//    49  31   general.b  STRING, "bb"
+//    80  33   w  rank 1, dims [4], F32, offset 0
+//   113       the index ends here; with the default alignment of 32 the
+//              blob starts at 128 and the file is 256 bytes, of which
+//              `w` is sixteen
+fn walk_fixture() -> Bytes
+    var c = bytes.cursor_le(bytes.zeros(256))
+    c.put_bytes(bytes.from_str("GGUF"))
+    c.put_u32(3)
+    c.put_u64(1)
+    c.put_u64(2)
+    c.put_u64(9)
+    c.put_bytes(bytes.from_str("general.a"))
+    c.put_u32(ggufval.value_type_code(GgufTypeUint32))
+    c.put_u32(7)
+    c.put_u64(9)
+    c.put_bytes(bytes.from_str("general.b"))
+    c.put_u32(ggufval.value_type_code(GgufTypeString))
+    c.put_u64(2)
+    c.put_bytes(bytes.from_str("bb"))
+    c.put_u64(1)
+    c.put_bytes(bytes.from_str("w"))
+    c.put_u32(1)
+    c.put_u64(4)
+    c.put_u32(ggufquant.type_code(GgufF32))
+    c.put_u64(0)
+    c.finish()

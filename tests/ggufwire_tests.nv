@@ -1,0 +1,1025 @@
+// ggufwire_tests.nv — the widths a version chooses, and the counts a
+// hostile file chooses.
+//
+// WHY THIS FILE IS SEPARATE.  The three API suites read version 3
+// little-endian files built by `ggufwrite`, the edge suite reads
+// version 3 files damaged the way a download is damaged, and the grid
+// suite reaches the far side of every closed set through the API.
+// Three things are still never reached between them: the WIDTHS only
+// version 1 and only the narrow value types use, the counts a file
+// declares but a writer cannot produce, and the answers `ggufread`
+// gives when its own state value is spelled by hand.  A width nothing
+// reads is a width nobody has checked.
+//
+// THE FIXTURES ARE LAID OUT BY HAND, and that is the point: the reader
+// is pinned against bytes a test wrote one field at a time, not against
+// bytes `ggufwrite` produced, so a defect the reader and the writer
+// share cannot hide behind a round trip.  Where the writer IS the
+// thing under test — the narrow integer widths, a non-default
+// alignment, a rewrite — the assertion is a round trip whose
+// expectations are the same numbers the fixture above pinned by hand.
+//
+// THE HOSTILE FILES ARE THE PACKAGE'S SECURITY PROPERTY.  Every count
+// in the format is a number the file chooses, and every count is a
+// `u64`, so at the top of the range it is a negative `Int` and a
+// reader that carried on would count a table of minus two billion
+// entries.  Each of those numbers is refuted here in a fixture a few
+// dozen bytes long: a tensor name whose length is 2^40, a dimension and
+// an offset with their top bits set, a UINT64 that does not fit, an
+// array of 2^63 items and an array of 2^40 four-byte ones.  The
+// evidence IS the size — an ask for any of these would want a gigabyte
+// out of a 64-byte image, so a test that passes has proved the refusal
+// came before the ask.
+
+use std.test
+use std.bytes
+use ggufhdr
+use ggufval
+use ggufquant
+use ggufmeta
+use ggufinfo
+use ggufrange
+use ggufread
+use ggufwrite
+use gguferr
+
+// ── the header, at every length and width ───────────────────────────
+
+@test
+fn test_the_header_refuses_every_buffer_too_short_to_hold_one() [io]
+    test.case("fewer than four bytes is not even a magic")
+    match ggufhdr.parse_header(bytes.zeros(2))
+        Ok(h)  => test.fail("two zero bytes parsed as a v${h.version} header")
+        Err(f) =>
+            test.assert(gguferr.is_corrupt(f))
+            test.assert_eq(gguferr.fault_offset(f), 0)
+
+    test.case("the magic alone does not carry the version")
+    match ggufhdr.parse_header(bytes.from_str("GGUF"))
+        Ok(_)  => test.fail("a bare magic parsed as a header")
+        Err(f) =>
+            test.assert_eq(gguferr.fault_offset(f), 4)
+            match f
+                GgufTruncated(at, want, total) =>
+                    test.assert_eq(at, 4)
+                    test.assert_eq(want, 4)
+                    test.assert_eq(total, 0)
+                _                              => test.fail("four bytes of magic is not a truncation")
+
+    test.case("a version 1 header is sixteen bytes and wants all of them")
+    var c = bytes.cursor_le(bytes.zeros(12))
+    c.put_bytes(ggufhdr.magic_bytes())
+    c.put_u32(1)
+    let twelve = c.finish()
+    match ggufhdr.parse_header(twelve)
+        Ok(_)  => test.fail("a version 1 header parsed from twelve bytes")
+        Err(f) =>
+            // Eight bytes are the two four-byte counts.  That number
+            // is the whole difference between version 1's header and
+            // versions 2 and 3's, and it is the number the fault
+            // carries.
+            match f
+                GgufTruncated(at, want, total) =>
+                    test.assert_eq(at, 8)
+                    test.assert_eq(want, 2 * ggufhdr.count_width(1)!)
+                    test.assert_eq(total, 4)
+                _                              => test.fail("a short version 1 header is not a truncation")
+
+    test.case("a count with its top bit set is a lie rather than a count")
+    match ggufhdr.parse_header(header_with_counts(bits.shl(1, 63), 0))
+        Ok(_)  => test.fail("a negative tensor count parsed as a header")
+        Err(f) =>
+            test.assert_eq(overflow_what(f), "tensor_count")
+            test.assert(gguferr.is_corrupt(f))
+    match ggufhdr.parse_header(header_with_counts(0, bits.shl(1, 63)))
+        Ok(_)  => test.fail("a negative metadata count parsed as a header")
+        Err(f) => test.assert_eq(overflow_what(f), "metadata_kv_count")
+
+// A version 1 file, laid out by hand: the one version whose counts are
+// four bytes wide, which is the whole of what makes it a version apart.
+//
+//     0  16  header — GGUF, version 1, one tensor, one metadata entry
+//    16  19  general.a  UINT16, 64
+//    35  25  w  rank 1, dims [4], F32, offset 0
+//    60      the index ends here, and with the default alignment of 32
+//            the blob starts at 64, of which `w` is sixteen bytes
+fn version_one_file() -> Bytes
+    var c = bytes.cursor_le(bytes.zeros(96))
+    c.put_bytes(ggufhdr.magic_bytes())
+    c.put_u32(1)
+    c.put_u32(1)
+    c.put_u32(1)
+    c.put_u32(9)
+    c.put_bytes(bytes.from_str("general.a"))
+    c.put_u32(ggufval.value_type_code(GgufTypeUint16))
+    c.put_u16(64)
+    c.put_u32(1)
+    c.put_bytes(bytes.from_str("w"))
+    c.put_u32(1)
+    c.put_u32(4)
+    c.put_u32(ggufquant.type_code(GgufF32))
+    c.put_u64(0)
+    c.finish()
+
+@test
+fn test_a_version_one_file_reads_at_the_four_byte_count_width() [io]
+    // A version 1 file is the only place `u64_in` takes the four-byte
+    // branch, because the count width follows the VERSION and not the
+    // field: a length, a dimension and an offset are all read at the
+    // version's width, and version 1 is the version that narrowed them.
+    let file = version_one_file()
+
+    test.case("the count width is the version's, and it is four")
+    test.assert_eq(ggufhdr.count_width(1)!, 4)
+    test.assert_eq(ggufhdr.header_bytes(1)!, 16)
+    test.assert_eq(ggufhdr.header_range(1)!.len, 16)
+
+    test.case("a sixteen-byte buffer is a whole version 1 header")
+    match ggufhdr.parse_header(bytes.slice(file, 0, 16))
+        Ok(h)  =>
+            test.assert_eq(h.version, 1)
+            test.assert_eq(h.tensor_count, 1)
+            test.assert_eq(h.metadata_count, 1)
+            test.assert_eq(ggufhdr.order_name(h.order), "little-endian")
+        Err(f) => test.fail(f.message())
+
+    test.case("the probe carries eight bytes of the table, and they are used")
+    match ggufread.parse_index(file)
+        Ok(ix) =>
+            test.assert_eq(ix.header.version, 1)
+            test.assert_eq(ggufmeta.count(ix.meta), 1)
+            // A UINT16 read at the version's four-byte count width and
+            // at its own two-byte value width in one entry: the two
+            // widths are independent and this is the file that says so.
+            test.assert_eq(int_of(file, "general.a"), 64)
+            test.assert_eq(ix.data_at, 64)
+            test.assert_eq(list.len(ix.tensors), 1)
+            match ggufread.tensor_range(ix, "w")
+                Ok(r)  =>
+                    test.assert_eq(r.at, 64)
+                    test.assert_eq(r.len, 16)
+                Err(f) => test.fail(f.message())
+            match ggufread.check_index(ix, 96)
+                // The blob the table accounts for is the tensor's
+                // sixteen bytes rounded up to the file's alignment:
+                // a blob ends on a boundary, and the four rows of
+                // four F32 weights are sixteen bytes, not sixteen
+                // bytes and then nothing.
+                Ok(n)  => test.assert_eq(n, ggufhdr.align_up(16, 32)!)
+                Err(f) => test.fail(f.message())
+        Err(f) => test.fail(f.message())
+
+// A version 3 big-endian file with one metadata entry per integer value
+// type and one per float width, laid out by hand.
+//
+// THE SAME BYTE IS TWO VALUES.  Four of the values below are a word of
+// 0xC8s: 200 as a UINT8 and -56 as an INT8, 51,200 as a UINT16 and
+// -14,336 as an INT16, 3,355,443,200 as a UINT32 and -939,524,096 as an
+// INT32.  A reader that dropped the sign, or read a width the file did
+// not write, answers the other member of the pair — which is what makes
+// eight keys worth pinning rather than one.
+//
+//     0   24  header — GGUF, version 3, no tensors, ten entries
+//    24  234  the entries, in the order below
+//   234       the index ends here and the blob starts at 256
+fn big_endian_values_file() -> Bytes
+    var c = bytes.cursor_be(bytes.zeros(288))
+    c.put_bytes(ggufhdr.magic_bytes())
+    c.put_u32(3)
+    c.put_u64(0)
+    c.put_u64(10)
+    c.put_u64(4)
+    c.put_bytes(bytes.from_str("w.u8"))
+    c.put_u32(ggufval.value_type_code(GgufTypeUint8))
+    c.put_u8(0xC8)
+    c.put_u64(4)
+    c.put_bytes(bytes.from_str("w.i8"))
+    c.put_u32(ggufval.value_type_code(GgufTypeInt8))
+    c.put_u8(0xC8)
+    c.put_u64(5)
+    c.put_bytes(bytes.from_str("w.u16"))
+    c.put_u32(ggufval.value_type_code(GgufTypeUint16))
+    c.put_u16(0xC800)
+    c.put_u64(5)
+    c.put_bytes(bytes.from_str("w.i16"))
+    c.put_u32(ggufval.value_type_code(GgufTypeInt16))
+    c.put_u16(0xC800)
+    c.put_u64(5)
+    c.put_bytes(bytes.from_str("w.u32"))
+    c.put_u32(ggufval.value_type_code(GgufTypeUint32))
+    c.put_u32(0xC8000000)
+    c.put_u64(5)
+    c.put_bytes(bytes.from_str("w.i32"))
+    c.put_u32(ggufval.value_type_code(GgufTypeInt32))
+    c.put_u32(0xC8000000)
+    c.put_u64(5)
+    c.put_bytes(bytes.from_str("w.u64"))
+    c.put_u32(ggufval.value_type_code(GgufTypeUint64))
+    c.put_u64(1234567890123)
+    c.put_u64(5)
+    c.put_bytes(bytes.from_str("w.i64"))
+    c.put_u32(ggufval.value_type_code(GgufTypeInt64))
+    c.put_u64(-1234567890123)
+    c.put_u64(5)
+    c.put_bytes(bytes.from_str("w.f32"))
+    c.put_u32(ggufval.value_type_code(GgufTypeFloat32))
+    c.put_u32(0x3FC00000)
+    c.put_u64(5)
+    c.put_bytes(bytes.from_str("w.f64"))
+    c.put_u32(ggufval.value_type_code(GgufTypeFloat64))
+    c.put_u64(0x4004000000000000)
+    c.finish()
+
+@test
+fn test_a_big_endian_file_reads_every_integer_width_the_other_way_round() [io]
+    // Big-endian is the order a reader has to be TOLD about: the magic
+    // is the same four characters either way and the version is read
+    // little-endian first to find out.  Everything after that is
+    // swapped, at eight different widths, and getting one width's swap
+    // wrong produces a plausible number rather than a fault — which is
+    // why every width is asserted rather than a sample.
+    let file = big_endian_values_file()
+
+    test.case("the order comes from the version field, read the wrong way first")
+    match ggufread.parse_index(file)
+        Ok(ix) =>
+            test.assert_eq(ggufhdr.order_name(ix.header.order), "big-endian")
+            test.assert_eq(ix.header.version, 3)
+            test.assert_eq(ggufmeta.count(ix.meta), 10)
+        Err(f) => test.fail(f.message())
+
+    test.case("one byte, two readings")
+    test.assert_eq(int_of(file, "w.u8"), 200)
+    test.assert_eq(int_of(file, "w.i8"), -56)
+
+    test.case("two bytes, two readings")
+    test.assert_eq(int_of(file, "w.u16"), 51200)
+    test.assert_eq(int_of(file, "w.i16"), -14336)
+
+    test.case("four bytes, two readings")
+    test.assert_eq(int_of(file, "w.u32"), 3355443200)
+    test.assert_eq(int_of(file, "w.i32"), -939524096)
+
+    test.case("eight bytes, and only one of them can overflow")
+    test.assert_eq(int_of(file, "w.u64"), 1234567890123)
+    test.assert_eq(int_of(file, "w.i64"), -1234567890123)
+
+    test.case("the two float widths keep their own width")
+    test.assert_eq(bits_of(file, "w.f32"), float.to_bits(1.5))
+    test.assert_eq(bits_of(file, "w.f64"), float.to_bits(2.5))
+
+    test.case("the entries are where the widths say they are")
+    // The walk reaches ten entries in a row only if every width is the
+    // one the file wrote, and the index's end is the sum of them: 234
+    // bytes of tables rounded up to the default alignment of 32.
+    match ggufread.parse_index(file)
+        Ok(ix) => test.assert_eq(ix.data_at, 256)
+        Err(f) => test.fail(f.message())
+
+// A version 3 little-endian file of FLOAT32 values whose four bytes are
+// written as patterns rather than as numbers: the eight binary32
+// classes a reader has to widen, each named for what it is.
+//
+//     0   24  header — GGUF, version 3, no tensors, eight entries
+//    24  174  the entries, one per pattern
+//   198       the blob's start, 198 rounded up to 224
+fn float32_patterns_file() -> Bytes
+    var c = bytes.cursor_le(bytes.zeros(256))
+    c.put_bytes(ggufhdr.magic_bytes())
+    c.put_u32(3)
+    c.put_u64(0)
+    c.put_u64(8)
+    c.put_u64(6)
+    c.put_bytes(bytes.from_str("w.zero"))
+    c.put_u32(ggufval.value_type_code(GgufTypeFloat32))
+    c.put_u32(0x00000000)
+    c.put_u64(7)
+    c.put_bytes(bytes.from_str("w.nzero"))
+    c.put_u32(ggufval.value_type_code(GgufTypeFloat32))
+    c.put_u32(0x80000000)
+    c.put_u64(6)
+    c.put_bytes(bytes.from_str("w.half"))
+    c.put_u32(ggufval.value_type_code(GgufTypeFloat32))
+    c.put_u32(0x3FC00000)
+    c.put_u64(5)
+    c.put_bytes(bytes.from_str("w.inf"))
+    c.put_u32(ggufval.value_type_code(GgufTypeFloat32))
+    c.put_u32(0x7F800000)
+    c.put_u64(6)
+    c.put_bytes(bytes.from_str("w.ninf"))
+    c.put_u32(ggufval.value_type_code(GgufTypeFloat32))
+    c.put_u32(0xFF800000)
+    c.put_u64(5)
+    c.put_bytes(bytes.from_str("w.nan"))
+    c.put_u32(ggufval.value_type_code(GgufTypeFloat32))
+    c.put_u32(0x7FC00000)
+    c.put_u64(5)
+    c.put_bytes(bytes.from_str("w.sub"))
+    c.put_u32(ggufval.value_type_code(GgufTypeFloat32))
+    c.put_u32(0x00000001)
+    c.put_u64(6)
+    c.put_bytes(bytes.from_str("w.wide"))
+    c.put_u32(ggufval.value_type_code(GgufTypeFloat32))
+    c.put_u32(0x007FFFFF)
+    c.finish()
+
+@test
+fn test_a_float32_value_widens_to_the_exact_double_it_came_from() [io]
+    // Every binary32 value is a binary64 value, so widening a metadata
+    // float moves nothing — and the four classes that need arithmetic
+    // to say that are the two zeroes, the subnormals, the infinities
+    // and the NaN.  The assertion is on the exact 64-bit pattern
+    // rather than on the number, because two of the eight do not
+    // compare equal to themselves under `==`.
+    let file = float32_patterns_file()
+
+    test.case("a zero keeps its sign")
+    test.assert_eq(bits_of(file, "w.zero"), 0x0000000000000000)
+    test.assert_eq(bits_of(file, "w.nzero"), bits.shl(1, 63))
+
+    test.case("a normal widening is the identity")
+    test.assert_eq(bits_of(file, "w.half"), float.to_bits(1.5))
+
+    test.case("the exponent all ones is an infinity or a NaN")
+    test.assert_eq(bits_of(file, "w.inf"), 0x7FF0000000000000)
+    test.assert_eq(bits_of(file, "w.ninf"), bits.shl(1, 63) | 0x7FF0000000000000)
+    test.assert_eq(bits_of(file, "w.nan"), 0x7FF8000000000000)
+
+    test.case("a subnormal is shifted up until its leading one is implicit")
+    // 2^-149: the smallest binary32 subnormal, whose binary64 exponent
+    // is 1023 - 149 and whose fraction is zero.  Exact, which is the
+    // claim — a widening that flushed subnormals to zero would answer
+    // the zero of the test above instead.
+    test.assert_eq(bits_of(file, "w.sub"), bits.shl(1023 - 149, 52))
+    // The largest subnormal, (1 - 2^-23) * 2^-126 = 2^-126 - 2^-149,
+    // borrows down one exponent: it is 2^-127's exponent field with the
+    // fraction 1 - 2^-22, which is 2^52 - 2^30 in last places.  A
+    // widening that shifted the float32's 23 fraction bits by 52 - 23
+    // and set no implicit leading one — the rule for a normal — would
+    // answer 0x380FFFFFE0000000 instead, one last place too high.
+    test.assert_eq(bits_of(file, "w.wide"), bits.shl(1023 - 127, 52) | (bits.shl(1, 52) - bits.shl(1, 30)))
+
+// A version 3 little-endian file with three arrays and no tensors:
+// three strings, an array of two arrays of bytes, and an empty array of
+// strings.
+//
+// An array whose element type is a string or another array is the one
+// item in the format whose length is not a multiplication — the format
+// records no total for it anywhere, so the walk is one ask per length
+// field, and this is the fixture that makes the reader take them.
+fn array_values_file() -> Bytes
+    var c = bytes.cursor_le(bytes.zeros(192))
+    c.put_bytes(ggufhdr.magic_bytes())
+    c.put_u32(3)
+    c.put_u64(0)
+    c.put_u64(3)
+    c.put_u64(6)
+    c.put_bytes(bytes.from_str("s.list"))
+    c.put_u32(ggufval.value_type_code(GgufTypeArray))
+    c.put_u32(ggufval.value_type_code(GgufTypeString))
+    c.put_u64(3)
+    c.put_u64(1)
+    c.put_bytes(bytes.from_str("a"))
+    c.put_u64(2)
+    c.put_bytes(bytes.from_str("bb"))
+    c.put_u64(3)
+    c.put_bytes(bytes.from_str("ccc"))
+    c.put_u64(6)
+    c.put_bytes(bytes.from_str("n.list"))
+    c.put_u32(ggufval.value_type_code(GgufTypeArray))
+    c.put_u32(ggufval.value_type_code(GgufTypeArray))
+    c.put_u64(2)
+    c.put_u32(ggufval.value_type_code(GgufTypeUint8))
+    c.put_u64(2)
+    c.put_u8(1)
+    c.put_u8(2)
+    c.put_u32(ggufval.value_type_code(GgufTypeUint8))
+    c.put_u64(1)
+    c.put_u8(3)
+    c.put_u64(6)
+    c.put_bytes(bytes.from_str("e.list"))
+    c.put_u32(ggufval.value_type_code(GgufTypeArray))
+    c.put_u32(ggufval.value_type_code(GgufTypeString))
+    c.put_u64(0)
+    c.finish()
+
+@test
+fn test_an_array_of_strings_and_an_array_of_arrays_are_walked_item_by_item() [io]
+    let file = array_values_file()
+
+    test.case("an array of strings is one length field per item")
+    match ggufread.parse_index(file)
+        Ok(ix) =>
+            match ggufmeta.str_list_at(ix.meta, "s.list")
+                Ok(xs) =>
+                    test.assert_eq(list.len(xs), 3)
+                    test.assert_eq(xs[0], "a")
+                    test.assert_eq(xs[1], "bb")
+                    test.assert_eq(xs[2], "ccc")
+                Err(f) => test.fail(f.message())
+        Err(f) => test.fail(f.message())
+
+    test.case("an array of arrays recurses, and each keeps its own length")
+    let m = meta_of(file)
+    match ggufmeta.list_at(m, "n.list")
+        Ok((kind, items)) =>
+            test.assert_eq(ggufval.value_type_code(kind),
+                           ggufval.value_type_code(GgufTypeArray))
+            test.assert_eq(list.len(items), 2)
+            match ggufval.as_list(items[0])
+                Some(inner) =>
+                    test.assert_eq(list.len(inner), 2)
+                    test.assert_eq(ggufval.as_int(inner[0]) ?? -1, 1)
+                    test.assert_eq(ggufval.as_int(inner[1]) ?? -1, 2)
+                None        => test.fail("the inner array answered as something else")
+            match ggufval.as_list(items[1])
+                Some(inner) =>
+                    test.assert_eq(list.len(inner), 1)
+                    test.assert_eq(ggufval.as_int(inner[0]) ?? -1, 3)
+                None        => test.fail("the second inner array answered as something else")
+        Err(f)            => test.fail(f.message())
+
+    test.case("an empty array still knows what its items would have been")
+    // The reason `list_at` can answer the element type at all: an
+    // array with no items has no item to ask, so the type the file
+    // declared is the only place it is written down.
+    match ggufmeta.list_at(m, "e.list")
+        Ok((kind, items)) =>
+            test.assert_eq(ggufval.value_type_name(kind), "string")
+            test.assert_eq(list.len(items), 0)
+        Err(f)            => test.fail(f.message())
+
+// ── the counts a writer cannot produce ──────────────────────────────
+
+// A version 3 little-endian file whose one tensor entry declares a name
+// of `n` bytes.  Nothing is written after the length field, and nothing
+// has to be: the number is refused, so the bytes it names are never
+// asked for and the file is thirty-two bytes long.
+fn tensor_name_length_file(n: Int) -> Bytes
+    var c = bytes.cursor_le(bytes.zeros(64))
+    c.put_bytes(ggufhdr.magic_bytes())
+    c.put_u32(3)
+    c.put_u64(1)
+    c.put_u64(0)
+    c.put_u64(n)
+    c.finish()
+
+// A version 3 little-endian file with one tensor of `rank` dimensions,
+// each of them `dim`, at `offset`.  Rank 1 with a dimension of 4 and an
+// offset of 0 is a tensor that checks out; the hostile callers hand it
+// a rank past the bound, or a number with its top bit set.
+fn tensor_entry_file(rank: Int, dim: Int, offset: Int) -> Bytes
+    var c = bytes.cursor_le(bytes.zeros(128))
+    c.put_bytes(ggufhdr.magic_bytes())
+    c.put_u32(3)
+    c.put_u64(1)
+    c.put_u64(0)
+    c.put_u64(1)
+    c.put_bytes(bytes.from_str("w"))
+    c.put_u32(rank)
+    var i = 0
+    while i < rank
+        c.put_u64(dim)
+        i = i + 1
+    c.put_u32(ggufquant.type_code(GgufF32))
+    c.put_u64(offset)
+    c.finish()
+
+// A version 3 little-endian file whose one metadata value is a UINT64
+// with its top bit set: the one value type whose full range does not
+// fit a signed `Int`, and the one place a wrapped answer would be a
+// plausible number rather than an obvious one.
+fn uint64_top_bit_file() -> Bytes
+    var c = bytes.cursor_le(bytes.zeros(64))
+    c.put_bytes(ggufhdr.magic_bytes())
+    c.put_u32(3)
+    c.put_u64(0)
+    c.put_u64(1)
+    c.put_u64(1)
+    c.put_bytes(bytes.from_str("v"))
+    c.put_u32(ggufval.value_type_code(GgufTypeUint64))
+    c.put_u64(bits.shl(1, 63))
+    c.finish()
+
+// A version 3 little-endian file whose one metadata value is an array of
+// `element` declaring `count` items, with no items written after the
+// count.  Both counts below are refused at the number, so none of the
+// items is ever asked for.
+fn array_count_file(element: GgufValueType, count: Int) -> Bytes
+    var c = bytes.cursor_le(bytes.zeros(64))
+    c.put_bytes(ggufhdr.magic_bytes())
+    c.put_u32(3)
+    c.put_u64(0)
+    c.put_u64(1)
+    c.put_u64(1)
+    c.put_bytes(bytes.from_str("v"))
+    c.put_u32(ggufval.value_type_code(GgufTypeArray))
+    c.put_u32(ggufval.value_type_code(element))
+    c.put_u64(count)
+    c.finish()
+
+@test
+fn test_a_hostile_count_is_refused_before_the_bytes_are_asked_for() [io]
+    // The package's first line of defence, and the one a happy-path
+    // suite never reaches: a count is refused at the number, so the ask
+    // the number implies is never made.  The fixtures are deliberately
+    // tiny — an ask for any of these would want a gigabyte out of a
+    // sixty-four-byte image, so a passing test is proof that the
+    // refusal came first rather than a shortage being reported instead
+    // of a lie.
+
+    test.case("a tensor name of 2^40 bytes")
+    match ggufread.parse_index(tensor_name_length_file(bits.shl(1, 40)))
+        Ok(_)  => test.fail("a tensor whose name is 2^40 bytes parsed")
+        Err(f) =>
+            test.assert_eq(overflow_what(f), "tensor name")
+            test.assert(gguferr.is_corrupt(f))
+            test.assert_eq(gguferr.fault_stage(f), "metadata")
+
+    test.case("a tensor name of 2^63 bytes — the same lie by sign")
+    match ggufread.parse_index(tensor_name_length_file(bits.shl(1, 63)))
+        Ok(_)  => test.fail("a tensor whose name is -2^63 bytes parsed")
+        Err(f) => test.assert_eq(overflow_what(f), "tensor name")
+
+    test.case("a rank past the bound, which has no end to ask for")
+    let too_many = ggufinfo.max_rank() + 1
+    match ggufread.parse_index(tensor_entry_file(too_many, 4, 0))
+        Ok(_)  => test.fail("a tensor of rank ${too_many} parsed")
+        Err(f) =>
+            match f
+                GgufBadRank(name, rank) =>
+                    test.assert_eq(name, "w")
+                    test.assert_eq(rank, too_many)
+                _                       => test.fail("a rank past the bound is not a bad rank")
+
+    test.case("a rank of zero is a tensor with no extents")
+    match ggufread.parse_index(tensor_entry_file(0, 4, 0))
+        Ok(_)  => test.fail("a tensor of rank zero parsed")
+        Err(f) =>
+            match f
+                GgufBadRank(_, rank) => test.assert_eq(rank, 0)
+                _                    => test.fail("rank zero is not a bad rank")
+
+    test.case("a dimension with its top bit set")
+    match ggufread.parse_index(tensor_entry_file(1, bits.shl(1, 63), 0))
+        Ok(_)  => test.fail("a dimension of -2^63 parsed")
+        Err(f) => test.assert_eq(overflow_what(f), "tensor dimension")
+
+    test.case("an offset with its top bit set")
+    match ggufread.parse_index(tensor_entry_file(1, 4, bits.shl(1, 63)))
+        Ok(_)  => test.fail("an offset of -2^63 parsed")
+        Err(f) => test.assert_eq(overflow_what(f), "tensor offset")
+
+    test.case("a UINT64 value that does not fit a signed Int")
+    match ggufread.parse_index(uint64_top_bit_file())
+        Ok(_)  => test.fail("a UINT64 with its top bit set parsed")
+        Err(f) => test.assert_eq(overflow_what(f), "uint64 value")
+
+    test.case("an array of 2^63 items")
+    match ggufread.parse_index(array_count_file(GgufTypeUint8, bits.shl(1, 63)))
+        Ok(_)  => test.fail("an array of 2^63 items parsed")
+        Err(f) => test.assert_eq(overflow_what(f), "array count")
+
+    test.case("an array of 2^40 four-byte items")
+    // The count fits a signed `Int` and the product does not: one
+    // multiplication is how a fixed-width array's length is found, and
+    // the division below it is the overflow check.  Without it the
+    // product would wrap negative and a four-terabyte array would read
+    // as a small one.
+    match ggufread.parse_index(array_count_file(GgufTypeUint8, bits.shl(1, 40)))
+        Ok(_)  => test.fail("an array of 2^40 items parsed")
+        Err(f) => test.assert_eq(overflow_what(f), "array bytes")
+
+    test.case("the same numbers on a file that is all there")
+    // The other half of every refusal above: rank 1, a dimension of 4
+    // and an offset of 0 is a tensor the reader takes, so the faults
+    // above are about the numbers and not about the fixture being
+    // short.  Its one entry is 33 bytes — the name's length, the name,
+    // the rank, the dimension, the kind and the offset — so the tables
+    // end 57 bytes in and the blob starts at 57 rounded up to 32.
+    match ggufread.parse_index(tensor_entry_file(1, 4, 0))
+        Ok(ix) =>
+            test.assert_eq(list.len(ix.tensors), 1)
+            test.assert_eq(ggufmeta.count(ix.meta), 0)
+            test.assert_eq(ix.data_at, 64)
+        Err(f) => test.fail(f.message())
+
+// A file whose one value is an array nested one deeper than the bound
+// the package imposes.  An array's element type may be ARRAY and
+// nothing in the format bounds the nesting, so this is the one
+// recursion a file could drive into a stack overflow — and the refusal
+// is at the depth, not at a byte, because a depth that is one too deep
+// has no end to ask for.
+fn deep_array_file() -> Bytes
+    let depth = ggufval.max_array_depth() + 1
+    var c = bytes.cursor_le(bytes.zeros(192))
+    c.put_bytes(ggufhdr.magic_bytes())
+    c.put_u32(3)
+    c.put_u64(0)
+    c.put_u64(1)
+    c.put_u64(1)
+    c.put_bytes(bytes.from_str("d"))
+    c.put_u32(ggufval.value_type_code(GgufTypeArray))
+    var i = 0
+    while i < depth
+        c.put_u32(ggufval.value_type_code(GgufTypeArray))
+        c.put_u64(1)
+        i = i + 1
+    c.finish()
+
+@test
+fn test_an_array_nested_past_the_bound_is_refused_rather_than_followed() [io]
+    test.case("the bound is the package's, and the file is one past it")
+    test.assert_eq(ggufval.max_array_depth(), 8)
+    match ggufread.parse_index(deep_array_file())
+        Ok(_)  => test.fail("an array nested past the bound parsed")
+        Err(f) =>
+            match f
+                GgufArrayTooDeep(d) =>
+                    test.assert_eq(d, ggufval.max_array_depth() + 1)
+                    test.assert_eq(gguferr.fault_stage(f), "metadata")
+                _                   => test.fail("the nesting bound is not the fault raised")
+
+// ── the reader spoken to directly ───────────────────────────────────
+
+@test
+fn test_a_reader_a_caller_spelled_by_hand_ends_where_its_bytes_do() [io]
+    // `GgufReader`'s fields are public on purpose — its doc block says a
+    // caller that wants to check the arithmetic can spell one — so both
+    // states below are states a caller can be in, and what the package
+    // answers from them is part of the surface rather than an accident
+    // of the two ways `reader` and `offer` reach a reader.
+    let head = ggufhdr.parse_header(header_with_counts(0, 0))!
+
+    test.case("a stage that is no table's ends instead of asking for ever")
+    let odd = GgufReader { stage: 5, want: ggufrange.range(0, 0), header: Some(head),
+                           entries: [], tensors: [], pending: bytes.zeros(0),
+                           alignment: ggufhdr.default_alignment() }
+    test.assert_eq(ggufread.stage_name(odd), "done")
+    test.assert(not ggufread.is_done(odd))
+    match ggufread.offer(odd, bytes.zeros(0))
+        Ok(r)  =>
+            test.assert(ggufread.is_done(r))
+            test.assert_eq(ggufread.stage_name(r), "done")
+            match ggufread.index_of(r)
+                Ok(ix) =>
+                    test.assert_eq(ix.data_at, 0)
+                    test.assert_eq(list.len(ix.tensors), 0)
+                Err(f) => test.fail(f.message())
+        Err(f) => test.fail(f.message())
+
+    test.case("a reader that is done and never had a header has no index")
+    let bare = GgufReader { stage: 3, want: ggufrange.range(0, 0), header: None,
+                            entries: [], tensors: [], pending: bytes.zeros(0),
+                            alignment: ggufhdr.default_alignment() }
+    test.assert(ggufread.is_done(bare))
+    match ggufread.index_of(bare)
+        Ok(_)  => test.fail("a headerless reader answered an index")
+        Err(f) =>
+            test.assert_eq(gguferr.fault_offset(f), 0)
+            match f
+                GgufTruncated(at, want, total) =>
+                    test.assert_eq(at, 0)
+                    test.assert_eq(want, ggufhdr.probe_range().len)
+                    test.assert_eq(total, 0)
+                _                              => test.fail("a missing header is not a truncation")
+
+// A source that fails rather than ends.  The stream docs keep the two
+// apart on purpose — an empty answer is the end of the stream and an
+// `Err` is a transport that broke — and this is the one of the two the
+// package's own suite never handed `read_index`.
+struct Broken
+    reads: Int
+
+impl Read[] for Broken
+    fn read(self, n: Int) -> Result<Bytes, IoError>
+        Err(IoClosed)
+
+@test
+fn test_a_source_that_fails_stops_the_index_where_it_stopped() [io]
+    test.case("a closed handle is the same answer as an ended one")
+    // The index stops where the bytes did and the fault carries the
+    // position the ask wanted: a host that cannot say how its source
+    // failed still gets a fault that says where.
+    match ggufread.read_index(Broken { reads: 0 })
+        Ok(_)  => test.fail("a closed source produced an index")
+        Err(f) =>
+            test.assert(gguferr.is_corrupt(f))
+            match f
+                GgufTruncated(at, want, total) =>
+                    test.assert_eq(at, 0)
+                    test.assert_eq(want, ggufhdr.probe_range().len)
+                    test.assert_eq(total, 0)
+                _                              => test.fail("a failed read is not a truncation")
+
+// ── the writer at the widths and the alignments ─────────────────────
+
+@test
+fn test_a_version_one_file_is_written_at_the_four_byte_count_width() [io]
+    // The writer's half of version 1: `put_count` narrows to four bytes
+    // for it, and the file it produces is the file the reader above
+    // reads — the same numbers, produced the other way round.
+    test.case("a version 1 write is a version 1 read")
+    var w = ggufwrite.writer(1, GgufLittleEndian, ggufhdr.default_alignment(), true)!
+    w = ggufwrite.push_kv(w, GgufKv { key: "general.a",
+                                      value: GgufNum(GgufTypeUint16, 64) })!
+    w = ggufwrite.push_tensor(w, GgufTensorInfo { name: "w", dims: [4],
+                                                  kind: GgufF32, offset: 0 })!
+    let built = ggufwrite.finish(w)!
+    test.assert_eq(bytes.len(built), ggufwrite.index_bound(w)!)
+    test.assert_eq(bytes.len(built), 64)
+    test.assert_eq(int_of(built, "general.a"), 64)
+    match ggufread.parse_index(built)
+        Ok(ix) =>
+            test.assert_eq(ix.header.version, 1)
+            test.assert_eq(ix.data_at, 64)
+            match ggufread.tensor_range(ix, "w")
+                Ok(r)  => test.assert_eq(r.len, 16)
+                Err(f) => test.fail(f.message())
+        Err(f) => test.fail(f.message())
+
+    test.case("the version moves the counts and only the counts")
+    // What version 1 narrows is the count width: the header's two
+    // counts and every string and array length.  The value's own two
+    // bytes are the same number in both versions, and a writer that
+    // narrowed those as well would write a UINT16 the reader could not
+    // find.
+    let one = GgufKv { key: "general.a", value: GgufNum(GgufTypeUint16, 64) }
+    test.assert_eq(ggufhdr.header_bytes(3)! - ggufhdr.header_bytes(1)!, 8)
+    test.assert_eq(ggufval.kv_bytes(one, 3)! - ggufval.kv_bytes(one, 1)!, 4)
+    test.assert_eq(ggufval.encoded_bytes(one.value, 3)!, ggufval.encoded_bytes(one.value, 1)!)
+    var wide = ggufwrite.default_writer()
+    wide = ggufwrite.push_kv(wide, one)!
+    let wide_built = ggufwrite.finish(wide)!
+    test.assert_eq(int_of(wide_built, "general.a"), 64)
+    match ggufread.parse_index(wide_built)
+        Ok(ix) => test.assert_eq(ix.header.version, 3)
+        Err(f) => test.fail(f.message())
+
+// A writer with one entry per integer width and per float width, and
+// the value each carries: the two that are the same byte read two ways,
+// the two that are the same word read two ways, the one that only
+// exists as an unsigned number, and the four float classes that need
+// arithmetic to put back.
+fn every_width_writer() -> GgufWriter
+    var w = ggufwrite.default_writer()
+    w = ggufwrite.set_kv(w, "w.u8", GgufNum(GgufTypeUint8, 200))!
+    w = ggufwrite.set_kv(w, "w.i8", GgufNum(GgufTypeInt8, -56))!
+    w = ggufwrite.set_kv(w, "w.u16", GgufNum(GgufTypeUint16, 51200))!
+    w = ggufwrite.set_kv(w, "w.i16", GgufNum(GgufTypeInt16, -14336))!
+    w = ggufwrite.set_kv(w, "w.u32", GgufNum(GgufTypeUint32, 3355443200))!
+    w = ggufwrite.set_kv(w, "w.i32", GgufNum(GgufTypeInt32, -939524096))!
+    w = ggufwrite.set_kv(w, "w.u64", GgufNum(GgufTypeUint64, 1234567890123))!
+    w = ggufwrite.set_kv(w, "w.i64", GgufNum(GgufTypeInt64, -1234567890123))!
+    w = ggufwrite.set_kv(w, "w.abs", GgufNum(GgufTypeUint64,
+                                             bits.shl(1, 62) + 1))!
+    w = ggufwrite.set_kv(w, "w.half", GgufReal(GgufTypeFloat32, 1.5))!
+    w = ggufwrite.set_kv(w, "w.double", GgufReal(GgufTypeFloat64, 2.5))!
+    w = ggufwrite.set_kv(w, "w.inf", GgufReal(GgufTypeFloat32,
+                                              float.from_bits(0x7FF0000000000000)))!
+    w = ggufwrite.set_kv(w, "w.nzero", GgufReal(GgufTypeFloat32,
+                                                float.from_bits(bits.shl(1, 63))))!
+    w = ggufwrite.set_kv(w, "w.nan", GgufReal(GgufTypeFloat32,
+                                              float.from_bits(0x7FF8000000000000)))!
+    w = ggufwrite.set_kv(w, "w.sub", GgufReal(GgufTypeFloat32,
+                                              float.from_bits(bits.shl(1023 - 149, 52))))!
+    w
+
+@test
+fn test_every_integer_width_round_trips_through_a_written_file() [io]
+    // The writer's half of the widths the reader pinned by hand above:
+    // each value is written at its own width and read back at the same
+    // one, so a writer that emitted four bytes for a UINT16 would leave
+    // the entry after it four bytes out and every key below it unread.
+    let built = ggufwrite.finish(every_width_writer())!
+
+    test.case("the eight integer widths keep their values")
+    test.assert_eq(int_of(built, "w.u8"), 200)
+    test.assert_eq(int_of(built, "w.i8"), -56)
+    test.assert_eq(int_of(built, "w.u16"), 51200)
+    test.assert_eq(int_of(built, "w.i16"), -14336)
+    test.assert_eq(int_of(built, "w.u32"), 3355443200)
+    test.assert_eq(int_of(built, "w.i32"), -939524096)
+    test.assert_eq(int_of(built, "w.u64"), 1234567890123)
+    test.assert_eq(int_of(built, "w.i64"), -1234567890123)
+    test.assert_eq(int_of(built, "w.abs"), bits.shl(1, 62) + 1)
+
+    test.case("the values that do not compare equal to themselves")
+    test.assert_eq(bits_of(built, "w.half"), float.to_bits(1.5))
+    test.assert_eq(bits_of(built, "w.double"), float.to_bits(2.5))
+    test.assert_eq(bits_of(built, "w.inf"), 0x7FF0000000000000)
+    test.assert_eq(bits_of(built, "w.nzero"), bits.shl(1, 63))
+    test.assert_eq(bits_of(built, "w.nan"), 0x7FF8000000000000)
+    test.assert_eq(bits_of(built, "w.sub"), bits.shl(1023 - 149, 52))
+
+    test.case("the bound the writer promised is the file it produced")
+    let w = every_width_writer()
+    test.assert_eq(bytes.len(built), ggufwrite.index_bound(w)!)
+    test.assert_eq(ggufwrite.data_at(w)!, bytes.len(built))
+
+@test
+fn test_a_non_default_alignment_is_written_into_the_table_once() [io]
+    test.case("a writer at 64 puts general.alignment in the file")
+    // Not the default means not optional: a reader that assumed 32
+    // would place every tensor in the file wrongly, so the writer
+    // declares it — and it declares it as a UINT32, which is what every
+    // implementation writes and every reader expects to find.
+    let w = ggufwrite.writer(3, GgufLittleEndian, 64, true)!
+    let built = ggufwrite.finish(w)!
+    let m = meta_of(built)
+    test.assert_eq(ggufmeta.count(m), 1)
+    test.assert_eq(ggufmeta.alignment(m)!, 64)
+    // The key the entry carries — `str_at` would refuse it, because the
+    // VALUE is a number and the value type is what `str_at` reads.
+    test.assert_eq(ggufmeta.keys(m)[0], ggufmeta.key_alignment())
+    test.assert_eq(ggufmeta.int_at(m, ggufmeta.key_alignment())!, 64)
+    // A UINT32 and not the writer's own word size: the entry every
+    // implementation writes and every reader expects to find is the
+    // thirty-two-bit one.
+    test.assert_eq(ggufval.value_type_code(ggufval.value_kind(
+                       ggufmeta.find(m, ggufmeta.key_alignment())!)),
+                   ggufval.value_type_code(GgufTypeUint32))
+
+    test.case("a writer that was handed the entry does not write it twice")
+    var twice = ggufwrite.writer(3, GgufLittleEndian, 64, true)!
+    twice = ggufwrite.push_kv(twice, GgufKv { key: ggufmeta.key_alignment(),
+                                              value: GgufNum(GgufTypeUint32, 64) })!
+    let handed = ggufwrite.finish(twice)!
+    let hm = meta_of(handed)
+    test.assert_eq(ggufmeta.count(hm), 1)
+    test.assert_eq(ggufmeta.alignment(hm)!, 64)
+    test.assert_eq(list.len(ggufmeta.duplicates(hm)), 0)
+
+@test
+fn test_rewriting_what_was_read_gives_the_bytes_back() [io]
+    // The identity `ggufwrite.rewriter` promises: everything pushed and
+    // no offset packing, so a caller that changes nothing gets the same
+    // bytes it read.  A round trip that is not exact is one that
+    // silently rewrites files, and a file whose index moved by a byte
+    // is a file every tensor in it is now wrong about.
+    let file = version_one_file()
+    let ix = ggufread.parse_index(file)!
+
+    test.case("a rewrite of a file nobody changed is the file")
+    let same = ggufwrite.finish(ggufwrite.rewriter(ix)!)!
+    test.assert_eq(bytes.len(same), ix.data_at)
+    test.assert(bytes.slice(same, 0, ix.data_at) == bytes.slice(file, 0, ix.data_at))
+
+    test.case("a rewrite of one key keeps the file's own offsets")
+    var changed = ggufwrite.rewriter(ix)!
+    changed = ggufwrite.set_kv(changed, "general.a", GgufNum(GgufTypeUint16, 128))!
+    let rebuilt = ggufwrite.finish(changed)!
+    test.assert_eq(bytes.len(rebuilt), ix.data_at)
+    test.assert_eq(int_of(rebuilt, "general.a"), 128)
+    match ggufread.parse_index(rebuilt)
+        Ok(ix2) =>
+            test.assert_eq(list.len(ix2.tensors), 1)
+            // The tensor's offset was the file's, not the writer's, so
+            // it is still where the file put it.
+            test.assert_eq(ix2.tensors[0].offset, ix.tensors[0].offset)
+            test.assert_eq(ix2.data_at, ix.data_at)
+        Err(f)  => test.fail(f.message())
+
+// ── the getters and the range arithmetic ────────────────────────────
+
+@test
+fn test_the_typed_getters_refuse_the_wrong_shape_and_have_a_name_each() [io]
+    test.case("a list of the declared type holding something else is not a list of floats")
+    // The declared element type is the type the FILE wrote, and one
+    // item of another kind makes the whole list the wrong shape: a
+    // caller that took the items it could read would build a scores
+    // vector that is short by the ones it could not.
+    let mixed = GgufList(GgufTypeFloat32, [GgufReal(GgufTypeFloat32, 1.5), GgufFlag(true)])
+    match ggufval.as_float_list(mixed)
+        Some(_) => test.fail("a list with a bool in it answered as floats")
+        None    => test.assert(true)
+    let m = ggufmeta.of_entries([GgufKv { key: "x", value: mixed }])
+    match ggufmeta.float_list_at(m, "x")
+        Ok(_)  => test.fail("a mixed list answered as floats")
+        Err(f) =>
+            test.assert_eq(gguferr.fault_stage(f), "metadata")
+            match f
+                GgufWrongValueType(key, want, got) =>
+                    test.assert_eq(key, "x")
+                    test.assert_eq(want, "array of float")
+                    test.assert_eq(got, "array")
+                _                                  => test.fail("the wrong shape is not a wrong value type")
+
+    test.case("list_at is for the array itself, so it refuses anything else")
+    let text = ggufmeta.of_entries([GgufKv { key: "x", value: GgufText("y") }])
+    match ggufmeta.list_at(text, "x")
+        Ok(_)  => test.fail("a string answered as an array")
+        Err(f) =>
+            match f
+                GgufWrongValueType(_, want, got) =>
+                    test.assert_eq(want, "array")
+                    test.assert_eq(got, "string")
+                _                                => test.fail("a string is not an array")
+    match ggufmeta.list_at(text, "absent")
+        Ok(_)  => test.fail("an absent key answered as an array")
+        Err(f) => test.assert(not gguferr.is_corrupt(f))
+
+    test.case("the chat template is answered when the file has one")
+    let key = ggufmeta.key_chat_template()
+    test.assert_eq(key, "tokenizer.chat_template")
+    let one = ggufmeta.of_entries([GgufKv { key: key, value: GgufText("{{ x }}") }])
+    match ggufmeta.chat_template(one)
+        Some(s) => test.assert_eq(s, "{{ x }}")
+        None    => test.fail("a file with a chat template answered none")
+    // The key being there is not the question: a base model has no
+    // template and an instruction-tuned one that wrote a bool where the
+    // template goes has none either.
+    let wrong = ggufmeta.of_entries([GgufKv { key: key, value: GgufFlag(true) }])
+    test.assert(ggufmeta.has(wrong, key))
+    match ggufmeta.chat_template(wrong)
+        Some(_) => test.fail("a bool answered as a chat template")
+        None    => test.assert(true)
+
+@test
+fn test_sub_and_join_answer_the_pieces_they_are_named_for() [io]
+    test.case("sub answers the piece when the piece is inside")
+    match ggufrange.sub(ggufrange.range(10, 5), 2, 3)
+        Ok(r)  =>
+            test.assert_eq(r.at, 12)
+            test.assert_eq(r.len, 3)
+        Err(f) => test.fail(f.message())
+
+    test.case("sub past the end reports the piece and nothing left of the range")
+    // A piece that starts past the range's end leaves no bytes behind
+    // it, and the fault says so with a zero rather than with a negative
+    // number a caller would print.
+    match ggufrange.sub(ggufrange.range(10, 5), 9, 1)
+        Ok(_)  => test.fail("a piece past the end answered a range")
+        Err(f) =>
+            match f
+                GgufTruncated(at, want, total) =>
+                    test.assert_eq(at, 19)
+                    test.assert_eq(want, 1)
+                    test.assert_eq(total, 0)
+                _                              => test.fail("a piece outside a range is not a truncation")
+
+    test.case("join is the smallest range covering both")
+    // The covering range, not the two laid end to end: a gap between
+    // them is inside it, and that is the padding the caller weighing a
+    // merge is asking about.  So a range that starts first and a range
+    // that ends last are the two ends of the answer, in either order.
+    let backwards = ggufrange.join(ggufrange.range(10, 5), ggufrange.range(0, 2))
+    test.assert_eq(backwards.at, 0)
+    test.assert_eq(backwards.len, 15)
+    let forwards = ggufrange.join(ggufrange.range(10, 5), ggufrange.range(12, 2))
+    test.assert_eq(forwards.at, 10)
+    test.assert_eq(forwards.len, 5)
+    let disjoint = ggufrange.join(ggufrange.range(0, 2), ggufrange.range(10, 5))
+    test.assert_eq(disjoint.at, 0)
+    test.assert_eq(disjoint.len, 15)
+
+// ── helpers ─────────────────────────────────────────────────────────
+
+// A version 3 little-endian header with the two counts the caller
+// chooses and nothing after it.
+fn header_with_counts(tensor_count: Int, metadata_count: Int) -> Bytes
+    var c = bytes.cursor_le(bytes.zeros(24))
+    c.put_bytes(ggufhdr.magic_bytes())
+    c.put_u32(3)
+    c.put_u64(tensor_count)
+    c.put_u64(metadata_count)
+    c.finish()
+
+// The metadata of a file this test built, or an empty table when it
+// does not parse — in which case the assertion that follows fails on
+// the value it looked for rather than on the parse.
+fn meta_of(image: Bytes) -> GgufMeta
+    match ggufread.parse_index(image)
+        Err(_) => ggufmeta.of_entries([])
+        Ok(ix) => ix.meta
+
+// The integer under a key of a file this test built, or a number no
+// fixture uses, so a failure names itself.
+fn int_of(image: Bytes, key: Str) -> Int
+    match ggufread.parse_index(image)
+        Err(_) => -999
+        Ok(ix) =>
+            match ggufmeta.int_at(ix.meta, key)
+                Err(_) => -999
+                Ok(n)  => n
+
+// The EXACT binary64 pattern under a key, rather than the number: a NaN
+// does not compare equal to itself and a negative zero compares equal
+// to zero, so the two that need this are the two a `Float` comparison
+// cannot answer.
+fn bits_of(image: Bytes, key: Str) -> Int
+    match ggufread.parse_index(image)
+        Err(_) => -1
+        Ok(ix) =>
+            match ggufmeta.float_at(ix.meta, key)
+                Err(_) => -1
+                Ok(x)  => float.to_bits(x)
+
+// The `what` of a count or an unsigned overflow, or "" when the fault is
+// something else: the two faults that carry a number the file chose,
+// which is what every hostile fixture here is about.
+fn overflow_what(f: GgufFault) -> Str
+    match f
+        GgufCountOverflow(what, _)    => what
+        GgufUnsignedOverflow(what, _) => what
+        _                             => ""
