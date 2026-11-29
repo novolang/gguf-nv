@@ -4,6 +4,13 @@ Every published version, newest first.  This file is on the publish
 allow-list, so it travels with the package: it is the only thing a
 consumer deciding whether to upgrade can read.
 
+## 0.1.1 — 2026-11-29
+
+### Changed
+
+- The 32-bit floats of the metadata are read and written with `float.from_bits32` and `float.to_bits32`, and the signed integers are read with `bits.sign_extend`.  The private `wide32`, `f32_bits` and `sign_extend` are gone, 60 lines.  No signature of the package changed.
+- The toolchain floor is 0.26.3, the release that has these calls.
+
 ## 0.1.0 — 2026-10-12
 
 The bodies.  All one hundred and sixty-seven `todo()`s are gone, across

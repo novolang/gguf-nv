@@ -98,28 +98,6 @@ fn put_count(var c: Cursor, v: Int, width: Int)
     else
         c.put_u64(v)
 
-// The 32-bit IEEE 754 pattern of a float, rounded to nearest-even.
-//
-// Rounded rather than bit-truncated: narrowing is a conversion and a
-// truncation would move every downstream weight by up to half a
-// quantum, which on a `rope_freq_base` is a different rotation for
-// every position in the sequence.
-fn f32_bits(x: Float) -> Int
-    let narrow: fp32 = x
-    let wide: Float = narrow
-    let d = float.to_bits(wide)
-    let sign = bits.shr(d, 63) << 31
-    let e = bits.shr(d, 52) & 0x7FF
-    let m = d & 0xFFFFFFFFFFFFF
-    if e == 0x7FF
-        return sign | 0x7F800000 | bits.shr(m, 29)
-    if e == 0
-        return sign
-    let e32 = e - 1023 + 127
-    if e32 >= 1
-        return sign | (e32 << 23) | bits.shr(m, 29)
-    sign | bits.shr(m | (1 << 52), 29 + 1 - e32)
-
 // A metadata value at the cursor, in the version's widths.
 fn put_value(var c: Cursor, v: GgufValue, version: Int)
     let width = ggufhdr.count_width(version)!
@@ -139,7 +117,7 @@ fn put_value(var c: Cursor, v: GgufValue, version: Int)
                 _ => c.put_u64(n)
         GgufReal(kind, f)        =>
             match ggufval.value_type_code(kind)
-                6 => c.put_u32(f32_bits(f))
+                6 => c.put_u32(float.to_bits32(f))
                 _ => c.put_u64(float.to_bits(f))
         GgufFlag(b)              => c.put_u8((if b then 1 else 0))
         GgufText(s)              =>

@@ -147,44 +147,6 @@ fn uint_at(b: Bytes, off: Int, width: Int, order: GgufByteOrder) -> Result<Int, 
         // cov: skip — every caller slices the bytes it asks for first
         None    => Err(GgufTruncated(off, width, bytes.len(b)))
 
-// `n` read as a two's-complement integer of `bits` bits.
-//
-// GGUF writes metadata integers as words and the type is what makes the
-// top bit a sign, so a reader that took them all as magnitudes would
-// report a `temperature` of 18,446,744,073,709,551,000 for a file that
-// meant -1.
-fn sign_extend(n: Int, bits: Int) -> Int
-    if bits < 64 and n >= (1 << (bits - 1))
-        return n - (1 << bits)
-    n
-
-// The float a 32-bit IEEE 754 pattern holds, widened to novo-lang's
-// `Float`.
-//
-// Exact, subnormals included: every binary32 value is a binary64 value,
-// so no metadata number changes when it is read and compared against
-// the number that wrote it.
-fn wide32(raw: Int) -> Float
-    let sign = bits.shr(raw, 31) << 63
-    let e = bits.shr(raw, 23) & 0xFF
-    var m = raw & 0x7FFFFF
-    if e == 0xFF
-        return float.from_bits(sign | (0x7FF << 52) | (m << 29))
-    if e == 0
-        if m == 0
-            return float.from_bits(sign)
-        // A subnormal: shift the fraction up until its leading one is
-        // the implicit bit, and the exponent counts the shifts down.
-        var shift = 0
-        var k = 0
-        while k < 23
-            if (m & 0x800000) == 0
-                m = m << 1
-                shift = shift + 1
-            k = k + 1
-        return float.from_bits(sign | ((1 - 127 - shift + 1023) << 52) | ((m & 0x7FFFFF) << 29))
-    float.from_bits(sign | ((e - 127 + 1023) << 52) | (m << 29))
-
 // How far an item in one of the two tables has been read.
 //
 // The two answers a scan gives, and the reader's whole protocol: either
@@ -339,7 +301,7 @@ fn int_value(b: Bytes, pos: Int, kind: GgufValueType,
         if w == 8 and raw < 0
             return Err(GgufUnsignedOverflow("uint64 value", 64))
         return Ok(raw)
-    Ok(sign_extend(raw, w * 8))
+    Ok(bits.sign_extend(raw, w * 8))
 
 // The value at `pos`, with `kind` already known and no tag at `pos`.
 //
@@ -367,7 +329,7 @@ fn bare_at(b: Bytes, pos: Int, kind: GgufValueType, order: GgufByteOrder,
                 i = i + 1
             Ok((GgufList(ekind, items), at))
         GgufTypeBool    => Ok((GgufFlag((bytes.byte_at(b, pos) ?? 0) != 0), pos + 1))
-        GgufTypeFloat32 => Ok((GgufReal(kind, wide32(uint_at(b, pos, 4, order)!)), pos + 4))
+        GgufTypeFloat32 => Ok((GgufReal(kind, float.from_bits32(uint_at(b, pos, 4, order)!)), pos + 4))
         GgufTypeFloat64 => Ok((GgufReal(kind, float.from_bits(uint_at(b, pos, 8, order)!)), pos + 8))
         GgufTypeUint8   => Ok((GgufNum(kind, int_value(b, pos, kind, order)!), pos + 1))
         GgufTypeInt8    => Ok((GgufNum(kind, int_value(b, pos, kind, order)!), pos + 1))
